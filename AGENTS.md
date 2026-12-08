@@ -1,0 +1,25 @@
+# Agent Instructions
+
+## Scope
+
+Read [SPEC.md](SPEC.md) and [policies/cost-policy.yaml](policies/cost-policy.yaml) before proposing infrastructure changes. Follow the [central documentation standard](https://github.com/yohi/.github/blob/master/docs/documentation-architecture.md). English is canonical; Japanese localization is limited to human-facing documents.
+
+## Workflow
+
+- Establish the requested objective, allowed changes, deliverables, completion and stop conditions. Keep changes proportional to the actual operational benefit.
+- Use a feature or feat branch. Preserve existing work; never force-push, discard changes or merge without Owner authorization.
+- Keep product functionality and schema migrations in the upstream product repository; do not implement them here to bypass upstream contracts.
+- Prefer the smallest verifiable deployment increment. No mandatory Superpowers workflow, independent review loop, handoff or additional design document unless explicitly needed and authorized.
+- Follow the [shared CI/CD adoption guide](https://github.com/yohi/.github/blob/master/docs/shared-ci-cd-adoption.md) for approved pinned sources, exact plan/diff and Owner approval before applying caller workflows. Do not silently install or activate CI, release or deployment automation.
+
+## Safety and authorization
+
+- Follow the cost policy. Unknown entitlement, billing behavior, authorization or data-export permission blocks the affected operation. Do not rely on alerts or estimates as hard billing caps.
+- Never commit credentials, tokens, private keys, Terraform state or real secret-bearing environment files. Do not read or export secrets unnecessarily.
+- No live cloud API, Terraform plan against live infrastructure, apply, destroy, service deployment, billing change, public exposure, credential rotation, state migration or data transfer without explicit scope-specific Owner authorization.
+- Offline formatting, static validation and fixture tests are preferred. Report what was actually tested, what was not run, and unresolved risks; do not confuse static checks with live evidence.
+- Stop at the requested deliverable and Owner decision. Do not automatically start another correction, review, deployment or migration.
+
+## Current state
+
+Scaffold only. No runnable deployment or verified infrastructure exists in this repository. Do not create placeholder resources merely to make a validation pass.
