@@ -1,0 +1,25 @@
+# Canonical policy declaration. Not an executable billing control.
+version: 1
+currency: USD
+fixed_monthly_budget_usd: 5
+fixed_subscription_requires_owner_approval: true
+variable_billing_allowed: false
+automatic_paid_upgrade: false
+automatic_paid_fallback: false
+unknown_billing_behavior: deny
+quota_exhaustion: fail_closed
+provider_candidates:
+  cloudflare:
+    free_plan: candidate
+    tunnel: candidate
+    workers_paid: denied
+    containers: denied
+    r2: denied
+  neon:
+    free_plan: candidate
+    paid_plan: denied
+  compute:
+    self_hosted: preferred
+    fixed_price_vps: approval_required
+# Candidate status does not authorize provisioning. All required services must
+# satisfy the policy, including downstream dependencies and data transfer.
