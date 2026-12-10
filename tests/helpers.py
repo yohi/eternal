@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
+import subprocess
 import tempfile
 import unittest
 from collections.abc import Callable
@@ -31,6 +33,7 @@ class FakeRunner:
 
     def __init__(self, available: tuple[str, ...] = ("docker", "iptables", "systemctl", "git", "tailscale", "runuser")) -> None:
         self.calls: list[tuple[list[str], dict[str, str] | None]] = []
+        self.timeouts: list[tuple[list[str], float | None]] = []
         self.rules: list[tuple[tuple[str, ...], Callable[[list[str]], Result] | Result]] = []
         self.available = set(available)
 
@@ -41,6 +44,7 @@ class FakeRunner:
     def run(self, argv, *, env=None, input_text=None, check=True, capture=True, timeout=None):  # noqa: ANN001, ARG002
         argv = list(argv)
         self.calls.append((argv, dict(env) if env else None))
+        self.timeouts.append((argv, timeout))
         for prefix, response in self.rules:
             if tuple(argv[: len(prefix)]) == prefix:
                 result = response(argv) if callable(response) else response
@@ -69,6 +73,53 @@ def write_mountinfo(path: Path, mounts: dict[str, str]) -> Path:
         lines.append(f"{i} 1 8:{i} / {mount_point} rw,relatime shared:{i} - {fstype} /dev/fixture{i} rw")
     path.write_text("\n".join(lines) + "\n")
     return path
+
+
+def generate_test_tls_material(directory: Path) -> tuple[Path, Path]:
+    """Generate an ephemeral CA and server PEM bundle outside the repository."""
+    executable = shutil.which("openssl")
+    if executable is None:
+        raise unittest.SkipTest("OpenSSL is required for TLS permission fixtures")
+    directory.mkdir(parents=True, exist_ok=True)
+
+    def run(*args: str) -> None:
+        result = subprocess.run(
+            [executable, *args],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode:
+            raise RuntimeError(f"OpenSSL test-certificate generation failed: {result.stderr.strip()}")
+
+    run(
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", "ca.key", "-out", "ca.pem", "-days", "1",
+        "-subj", "/CN=Eternal-Temporary-Test-CA",
+        "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+    )
+    run(
+        "req", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", "server.key", "-out", "server.csr",
+        "-subj", "/CN=localhost",
+    )
+    (directory / "server.ext").write_text(
+        "[server_cert]\n"
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\n"
+        "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+    )
+    run(
+        "x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+        "-CAcreateserial", "-out", "server.crt", "-days", "1", "-sha256",
+        "-extfile", "server.ext", "-extensions", "server_cert",
+    )
+    server_bundle = directory / "server.pem"
+    server_bundle.write_bytes((directory / "server.crt").read_bytes() + (directory / "server.key").read_bytes())
+    return directory / "ca.pem", server_bundle
 
 
 def write_env(path: Path, values: dict[str, str]) -> Path:

@@ -195,12 +195,16 @@ class ChronosDeployment:
             "CHRONOS_CREDENTIALS_DIR": self.cred_dir,
         }
         # State may contain data/ and backups/; every other pair must be disjoint.
-        allowed_nesting = ({"CHRONOS_STATE_DIR", "CHRONOS_DATA_DIR"}, {"CHRONOS_STATE_DIR", "CHRONOS_BACKUP_DIR"})
+        allowed_children = {"CHRONOS_DATA_DIR", "CHRONOS_BACKUP_DIR"}
         names = list(paths)
         for i, a in enumerate(names):
             for b in names[i + 1 :]:
-                overlap = ops.path_inside(paths[a], paths[b]) or ops.path_inside(paths[b], paths[a])
-                if overlap and {a, b} not in allowed_nesting:
+                a_inside_b = ops.path_inside(paths[a], paths[b])
+                b_inside_a = ops.path_inside(paths[b], paths[a])
+                allowed = (
+                    a == "CHRONOS_STATE_DIR" and b in allowed_children and b_inside_a and not a_inside_b
+                ) or (b == "CHRONOS_STATE_DIR" and a in allowed_children and a_inside_b and not b_inside_a)
+                if (a_inside_b or b_inside_a) and not allowed:
                     errors.append(f"{a} and {b} must not overlap")
         if ops.path_inside(self.cred_dir, REPO_ROOT) or ops.path_inside(self.data_dir, REPO_ROOT):
             errors.append("state and credentials must live outside the Git working tree")
@@ -263,6 +267,14 @@ class ChronosDeployment:
         if dir_st is not None:
             checks.require(
                 dir_st.st_uid == self.host.root_uid, "credentials directory owned by root", "credentials directory must be owned by root"
+            )
+            searchable = (dir_st.st_uid == self.host.runtime_uid and dir_st.st_mode & stat.S_IXUSR) or (
+                dir_st.st_gid == self.host.runtime_gid and dir_st.st_mode & stat.S_IXGRP
+            )
+            checks.require(
+                bool(searchable),
+                "credentials directory searchable by UID 10001",
+                "credentials directory is not searchable by UID/GID 10001",
             )
         st = check_owner_mode(
             checks, self.registry, "credential registry", kind="file", forbid_bits=stat.S_IWGRP | stat.S_IWOTH | stat.S_IROTH
@@ -476,24 +488,33 @@ class ChronosDeployment:
             self._start_locked(data, target)
 
     def _start_locked(self, data: dict[str, Any], image_id: str) -> None:
-        artifact = self._artifact(data, image_id)
-        self.preflight().raise_if_failed()
+        artifact = self._validate_start_locked(data, image_id)
         tag = artifact["tag"]
-        if self.image_id_of(tag) != image_id:
-            raise EternalError("local image tag does not resolve to the admitted image ID")
         self.compose(tag, "up", "-d", "--no-build", "--pull", "never", "--remove-orphans")
         cid = self.running_container(tag)
         running_image = (
             self.host.runner.run(["docker", "inspect", "--format", "{{.Image}}", cid], check=False).stdout.strip() if cid else ""
         )
         if running_image != image_id:
-            self.compose(tag, "down", "--timeout", "60", check=False)
+            stopped = self.compose(tag, "down", "--timeout", "60", check=False)
+            if stopped.returncode != 0:
+                raise EternalError(
+                    "running container image does not match the admitted image; stop failed and container may remain running"
+                )
             raise EternalError("running container image does not match the admitted image; stopped")
         if data.get("current") != image_id:
             data["previous"], data["current"] = data.get("current"), image_id
         self.state.record(data, "start", imageId=image_id)
         self.state.save(data)
         self.wait_ready()
+
+    def _validate_start_locked(self, data: dict[str, Any], image_id: str) -> dict[str, Any]:
+        artifact = self._artifact(data, image_id)
+        self.preflight().raise_if_failed()
+        tag = artifact["tag"]
+        if self.image_id_of(tag) != image_id:
+            raise EternalError("local image tag does not resolve to the admitted image ID")
+        return artifact
 
     def wait_ready(self) -> None:
         timeout = float(self.cfg["CHRONOS_READY_TIMEOUT_SECONDS"])
@@ -511,13 +532,14 @@ class ChronosDeployment:
         info("ready")
 
     def stop(self) -> None:
-        data = self.state.load()
-        tag = self._current_tag(data)
-        # Stop is always allowed (fail-safe); no admission required.
-        self.compose(tag, "down", "--timeout", "60")
-        data_ = self.state.load()
-        self.state.record(data_, "stop")
-        self.state.save(data_)
+        with self._op_lock():
+            data = self.state.load()
+            tag = self._current_tag(data)
+            # Stop is always allowed (fail-safe); no admission required.
+            self.compose(tag, "down", "--timeout", "60")
+            data_ = self.state.load()
+            self.state.record(data_, "stop")
+            self.state.save(data_)
 
     def restart(self) -> None:
         with self._op_lock():
@@ -526,6 +548,7 @@ class ChronosDeployment:
             if not isinstance(current, str):
                 raise EternalError("no current artifact recorded")
             self._admit("restart", current)
+            self._validate_start_locked(data, current)
             self.compose(self._current_tag(data), "down", "--timeout", "60")
             self._start_locked(data, current)
 
@@ -597,13 +620,14 @@ class ChronosDeployment:
             chain, spec = rule[0], rule[1:]
             expected = ["-A", chain, *spec]
             existing = inspected[chain]
-            matching = sum(line.split() == expected for line in existing)
-            if matching == 1 and existing[0].split() == expected:
+            matching_positions = [index for index, line in enumerate(existing) if line.split() == expected]
+            if len(matching_positions) == 1 and matching_positions[0] == 0:
                 continue
-            for _ in range(matching):
-                self.host.runner.run(["iptables", "-D", chain, *spec])
-            if matching != 1 or not existing or existing[0].split() != expected:
+            if not matching_positions or matching_positions[0] != 0:
                 self.host.runner.run(["iptables", "-I", chain, "1", *spec])
+                matching_positions = [index + 1 for index in matching_positions]
+            for position in reversed(matching_positions[1:] if matching_positions and matching_positions[0] == 0 else matching_positions):
+                self.host.runner.run(["iptables", "-D", chain, str(position + 1)])
 
         checks = Checks()
         self.check_egress_guard(checks)
@@ -639,10 +663,11 @@ class ChronosDeployment:
 
     def credentials_init(self, projects: Sequence[str]) -> None:
         self._require_root_admit("credentials")
-        if self.registry.exists():
-            raise EternalError("registry already exists; use add/revoke/remove")
-        ensure_dir(self.cred_dir, mode=0o750, uid=self.host.root_uid, gid=self.host.runtime_gid)
-        self._write_registry({"version": 1, "projects": sorted(set(projects)), "credentials": []})
+        with self._op_lock():
+            if self.registry.exists():
+                raise EternalError("registry already exists; use add/revoke/remove")
+            ensure_dir(self.cred_dir, mode=0o750, uid=self.host.root_uid, gid=self.host.runtime_gid)
+            self._write_registry({"version": 1, "projects": sorted(set(projects)), "credentials": []})
 
     def credentials_add(
         self, *, cred_id: str, principal: str, project: str, tools: Sequence[str], expires_at: str, token_sha256: str
@@ -650,42 +675,45 @@ class ChronosDeployment:
         self._require_root_admit("credentials")
         if not is_sha256_hex(token_sha256):
             raise EternalError("token hash must be 64 lowercase hex characters (never pass the raw token)")
-        doc = self._load_registry()
-        if project not in doc["projects"]:
-            doc["projects"] = sorted({*doc["projects"], project})
-        doc["credentials"].append(
-            {
-                "id": cred_id,
-                "principal": principal,
-                "token_sha256": token_sha256,
-                "project": project,
-                "tools": sorted(set(tools)),
-                "expires_at": expires_at,
-                "revoked": False,
-            }
-        )
-        self._write_registry(doc)
+        with self._op_lock():
+            doc = self._load_registry()
+            if project not in doc["projects"]:
+                doc["projects"] = sorted({*doc["projects"], project})
+            doc["credentials"].append(
+                {
+                    "id": cred_id,
+                    "principal": principal,
+                    "token_sha256": token_sha256,
+                    "project": project,
+                    "tools": sorted(set(tools)),
+                    "expires_at": expires_at,
+                    "revoked": False,
+                }
+            )
+            self._write_registry(doc)
 
     def credentials_revoke(self, cred_id: str) -> None:
         self._require_root_admit("credentials")
-        doc = self._load_registry()
-        found = False
-        for cred in doc["credentials"]:
-            if cred["id"] == cred_id:
-                cred["revoked"] = True
-                found = True
-        if not found:
-            raise EternalError("credential id not found")
-        self._write_registry(doc)
+        with self._op_lock():
+            doc = self._load_registry()
+            found = False
+            for cred in doc["credentials"]:
+                if cred["id"] == cred_id:
+                    cred["revoked"] = True
+                    found = True
+            if not found:
+                raise EternalError("credential id not found")
+            self._write_registry(doc)
 
     def credentials_remove(self, cred_id: str) -> None:
         self._require_root_admit("credentials")
-        doc = self._load_registry()
-        before = len(doc["credentials"])
-        doc["credentials"] = [c for c in doc["credentials"] if c["id"] != cred_id]
-        if len(doc["credentials"]) == before:
-            raise EternalError("credential id not found")
-        self._write_registry(doc)
+        with self._op_lock():
+            doc = self._load_registry()
+            before = len(doc["credentials"])
+            doc["credentials"] = [c for c in doc["credentials"] if c["id"] != cred_id]
+            if len(doc["credentials"]) == before:
+                raise EternalError("credential id not found")
+            self._write_registry(doc)
 
     def _require_root_admit(self, action: str) -> None:
         if self.host.euid() != 0:
@@ -791,23 +819,31 @@ class ChronosDeployment:
             self.state.save(data)
             info("isolated restore prepared; run 'restore-check' and switch CHRONOS_DATA_DIR only by explicit Owner action")
 
-    def restore_check(self, target_dir: Path) -> None:
-        """Start the current artifact on the restored directory with no network and wait for health."""
+    def restore_check(self, target_dir: Path, image_id: str | None = None) -> None:
+        """Start an admitted artifact on restored data without network and wait for health."""
         with self._op_lock():
             data = self.state.load()
-            current = data.get("current")
-            if not isinstance(current, str):
-                raise EternalError("no current artifact recorded")
-            self._admit("restore", current)
+            selected = image_id or data.get("current")
+            if not isinstance(selected, str) or not is_image_id(selected):
+                raise EternalError("no artifact selected; pass --image <sha256:...> from a recorded build")
+            self._admit("restore", selected)
             if ops.path_inside(target_dir, self.data_dir) or ops.path_inside(self.data_dir, target_dir):
                 raise EternalError("restore-check must not use the live data directory")
             checks = Checks()
             check_owner_mode(checks, target_dir, "restore target", uid=self.host.runtime_uid, gid=self.host.runtime_gid, mode=0o700)
             self.check_registry(checks)
             checks.raise_if_failed()
-            self._artifact(data, current)
+            artifact = self._artifact(data, selected)
+            db = target_dir / DB_NAME
+            if not db.is_file():
+                raise EternalError("restore-check target has no database file")
+            restored_schema = set(read_schema_versions(db))
+            if not restored_schema <= set(artifact["schemaVersions"]):
+                raise EternalError("restored data schema is newer than the selected artifact")
             name = "eternal-chronos-restore-check"
             runner = self.host.runner
+            ready_timeout = float(self.cfg["CHRONOS_READY_TIMEOUT_SECONDS"])
+            deadline = self.host.clock() + ready_timeout
             runner.run(
                 [
                     "docker",
@@ -835,23 +871,31 @@ class ChronosDeployment:
                     f"type=bind,source={target_dir},target=/data",
                     "--mount",
                     f"type=bind,source={self.cred_dir},target=/run/chronos/credentials,readonly",
-                    current,
+                    selected,
                 ]
             )
             stop_error: str | None = None
             try:
+                def healthy() -> bool:
+                    remaining = deadline - self.host.clock()
+                    if remaining <= 0:
+                        return False
+                    result = runner.run(
+                        ["docker", "inspect", "--format", "{{.State.Health.Status}}", name],
+                        check=False,
+                        timeout=remaining,
+                    )
+                    return result.stdout.strip() == "healthy"
+
                 healthy = ops.wait_until(
-                    lambda: (
-                        runner.run(["docker", "inspect", "--format", "{{.State.Health.Status}}", name], check=False).stdout.strip()
-                        == "healthy"
-                    ),
-                    timeout=float(self.cfg["CHRONOS_READY_TIMEOUT_SECONDS"]),
+                    healthy,
+                    timeout=ready_timeout,
                     sleep=self.host.sleep,
                     clock=self.host.clock,
                 )
             finally:
                 try:
-                    stopped = runner.run(["docker", "stop", "--timeout", "60", name], check=False)
+                    stopped = runner.run(["docker", "stop", "--timeout", "60", name], check=False, timeout=65)
                     if stopped.returncode != 0:
                         stop_error = "docker stop exited unsuccessfully"
                 except EternalError as exc:
@@ -875,6 +919,7 @@ class ChronosDeployment:
             current = data.get("current")
             if current == image_id:
                 raise EternalError("image is already current")
+            self._validate_start_locked(data, image_id)
             db = self.data_dir / DB_NAME
             backup = self._backup_locked("pre-upgrade") if db.exists() else None
             data = self.state.load()
@@ -899,6 +944,7 @@ class ChronosDeployment:
                 raise EternalError("no previous artifact recorded")
             prev_artifact = self._artifact(data, previous)
             self._admit("rollback", previous)
+            self._validate_start_locked(data, previous)
             db = self.data_dir / DB_NAME
             if db.exists():
                 snapshot = self._backup_locked("pre-rollback")

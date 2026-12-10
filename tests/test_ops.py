@@ -269,6 +269,35 @@ class TailscaleServeTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("UNKNOWN", findings[0])
 
+    def test_foreground_funnel_is_detected(self) -> None:
+        payload = {
+            "AllowFunnel": {},
+            "Foreground": {"AllowFunnel": {"cg-host.example.ts.net:8443": True}},
+            "TCP": {"8443": {"HTTPS": True}},
+            "Web": {
+                "cg-host.example.ts.net:8443": {
+                    "Handlers": {"/": {"Proxy": "http://127.0.0.1:8765"}}
+                }
+            },
+        }
+        ok, findings = ops.check_tailscale_serve(
+            self.runner_for(payload), 8443, 8765, ["cg-host.example.ts.net:8443"]
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("Funnel is enabled" in finding for finding in findings))
+
+
+class StateFileTests(unittest.TestCase):
+    def test_load_rejects_invalid_artifacts_and_history_types(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "state.json"
+            state = ops.StateFile(path)
+            for field, value in (("artifacts", []), ("history", "not-a-list")):
+                with self.subTest(field=field):
+                    path.write_text(json.dumps({"schemaVersion": 1, field: value}))
+                    with self.assertRaisesRegex(ops.EternalError, field):
+                        state.load()
+
 
 if __name__ == "__main__":
     unittest.main()

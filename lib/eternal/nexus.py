@@ -33,6 +33,7 @@ from .common import (
     Checks,
     EternalError,
     KeySpec,
+    PreflightError,
     Runner,
     atomic_write,
     check_free_space,
@@ -526,8 +527,9 @@ class NexusDeployment:
                 )
             elif any(storage.iterdir()):
                 checks.fail("storage directory is not empty and has no binding marker")
-        check_local_fs(checks, self.storage_parent, "storage", mountinfo=self.host.mountinfo)
-        check_free_space(checks, self.storage_parent, "storage", float(self.cfg["NX_MIN_FREE_GIB"]), self.host.free_fn)
+        effective_storage = storage if storage.exists() else self.storage_parent
+        check_local_fs(checks, effective_storage, "storage", mountinfo=self.host.mountinfo)
+        check_free_space(checks, effective_storage, "storage", float(self.cfg["NX_MIN_FREE_GIB"]), self.host.free_fn)
 
         # Git executable: /usr/bin/git in a directory the service cannot write.
         checks.require(Path("/usr/bin/git").is_file(), "/usr/bin/git present", "/usr/bin/git missing")
@@ -759,6 +761,7 @@ class NexusDeployment:
             check_owner_mode(checks, self.base, "base directory", uid=self.host.root_uid, forbid_bits=0o022)
             check_free_space(checks, self.base, "base directory", float(self.cfg["NX_MIN_FREE_GIB"]), self.host.free_fn)
             checks.raise_if_failed()
+            data = self.state.load()
             target = self.release_dir(release)
             if target.exists():
                 return self._recover_release_record(target, release)
@@ -806,7 +809,6 @@ class NexusDeployment:
             except BaseException:
                 shutil.rmtree(staging, ignore_errors=True)
                 raise
-            data = self.state.load()
             data["artifacts"][release] = {"treeDigest": digest, "node": info_doc.get("node"), "installedAt": ops.utc_iso()}
             self.state.record(data, "install-release", release=release)
             self.state.save(data)
@@ -959,10 +961,8 @@ class NexusDeployment:
         atomic_write(self.host.journald_conf, self.render_journald(), mode=0o644, uid=0, gid=0)
         self._systemctl("daemon-reload")
         self._systemctl("start", TLS_PROXY_UNIT_NAME)
-        ollama_checks = Checks()
         try:
-            self._check_ollama(ollama_checks)
-            ollama_checks.raise_if_failed()
+            self._wait_ollama_ready()
         except Exception as exc:
             self._stop_proxy_after_failure(exc)
             raise
@@ -977,6 +977,18 @@ class NexusDeployment:
         self.state.record(data, "start", **selection)
         self.state.save(data)
         self.wait_ready()
+
+    def _wait_ollama_ready(self) -> None:
+        last_failures: list[str] = []
+
+        def ready() -> bool:
+            checks = Checks()
+            self._check_ollama(checks)
+            last_failures[:] = checks.failures
+            return not checks.failures
+
+        if not ops.wait_until(ready, timeout=30.0, sleep=self.host.sleep, clock=self.host.clock):
+            raise PreflightError(last_failures or ["local Ollama readiness timed out"])
 
     def wait_ready(self) -> None:
         last: dict[str, Any] = {}
@@ -1038,6 +1050,8 @@ class NexusDeployment:
         self._admit("upgrade", release=release, commit=self.cfg["NX_APPROVED_COMMIT"])
         with self._op_lock():
             data = self.state.load()
+            target_storage = self.storage_dir(release, self.cfg["NX_APPROVED_COMMIT"])
+            self.preflight(release=release, storage=target_storage, check_ollama=False).raise_if_failed()
             self._stop_and_verify()
             self.state.record(data, "upgrade", release=release)
             self._start_locked(data, release, self.cfg["NX_APPROVED_COMMIT"])
@@ -1045,16 +1059,16 @@ class NexusDeployment:
     def rollback(self) -> None:
         """Return to the previous (release, commit) pair; its bound storage is reused, never deleted."""
         self._require_root("rollback")
-        data = self.state.load()
-        previous = data.get("previous")
-        if not isinstance(previous, dict):
-            raise EternalError("no previous selection recorded")
-        release, commit = previous["release"], previous["commit"]
-        if release != self.cfg["NX_RELEASE"] or commit != self.cfg["NX_APPROVED_COMMIT"]:
-            raise EternalError(f"set NX_RELEASE={release} and NX_APPROVED_COMMIT={commit} in the host configuration first")
-        self._admit("rollback", release=release, commit=commit)
-        account, owner = self.service_account(), self.clone_owner()
         with self._op_lock():
+            data = self.state.load()
+            previous = data.get("previous")
+            if not isinstance(previous, dict):
+                raise EternalError("no previous selection recorded")
+            release, commit = previous["release"], previous["commit"]
+            if release != self.cfg["NX_RELEASE"] or commit != self.cfg["NX_APPROVED_COMMIT"]:
+                raise EternalError(f"set NX_RELEASE={release} and NX_APPROVED_COMMIT={commit} in the host configuration first")
+            self._admit("rollback", release=release, commit=commit)
+            account, owner = self.service_account(), self.clone_owner()
             self._stop_and_verify()
             if self._git("rev-parse", "HEAD").stdout.strip() != commit:
                 self._git("-c", "advice.detachedHead=false", "checkout", "-q", "--detach", commit)
@@ -1104,24 +1118,26 @@ class NexusDeployment:
         self._admit("credentials")
         if not is_sha256_hex(sha256):
             raise EternalError("token hash must be 64 lowercase hex characters (never pass the raw token)")
-        doc = self._load_tokens()
-        entry: dict[str, Any] = {"id": token_id, "sha256": sha256, "workspaces": [self.cfg["NX_WORKSPACE_ID"]]}
-        if tools:
-            entry["tools"] = sorted(set(tools))
-        if not_after:
-            entry["notAfter"] = not_after
-        doc["tokens"].append(entry)
-        self._write_tokens(doc)
+        with self._op_lock():
+            doc = self._load_tokens()
+            entry: dict[str, Any] = {"id": token_id, "sha256": sha256, "workspaces": [self.cfg["NX_WORKSPACE_ID"]]}
+            if tools:
+                entry["tools"] = sorted(set(tools))
+            if not_after:
+                entry["notAfter"] = not_after
+            doc["tokens"].append(entry)
+            self._write_tokens(doc)
 
     def tokens_remove(self, token_id: str) -> None:
         self._require_root("tokens remove")
         self._admit("credentials")
-        doc = self._load_tokens()
-        before = len(doc["tokens"])
-        doc["tokens"] = [t for t in doc["tokens"] if t["id"] != token_id]
-        if len(doc["tokens"]) == before:
-            raise EternalError("token id not found")
-        self._write_tokens(doc)
+        with self._op_lock():
+            doc = self._load_tokens()
+            before = len(doc["tokens"])
+            doc["tokens"] = [t for t in doc["tokens"] if t["id"] != token_id]
+            if len(doc["tokens"]) == before:
+                raise EternalError("token id not found")
+            self._write_tokens(doc)
 
     # ---- backup / restore ---------------------------------------------
 

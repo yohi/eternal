@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import shutil
@@ -102,10 +103,29 @@ class TrackedFileTests(TempDirTestCase):
         self.assertIn(visible, files)
 
 
+def compose_base_environment() -> dict[str, str]:
+    path = os.environ.get("PATH", "/usr/bin:/bin")
+    docker = shutil.which("docker")
+    if docker is not None:
+        path = f"{path}:{Path(docker).parent}"
+    home = os.environ.get("HOME") or str(Path.home())
+    return {
+        "PATH": path,
+        "HOME": home,
+        "DOCKER_CONFIG": os.environ.get("DOCKER_CONFIG") or str(Path(home) / ".docker"),
+    }
+
+
+def compose_test_environment() -> dict[str, str]:
+    return {**compose_base_environment(), **COMPOSE_ENV}
+
+
 def compose_available() -> bool:
     if shutil.which("docker") is None:
         return False
-    return subprocess.run(["docker", "compose", "version"], capture_output=True, check=False).returncode == 0
+    return subprocess.run(
+        ["docker", "compose", "version"], capture_output=True, check=False, env=compose_test_environment()
+    ).returncode == 0
 
 
 @unittest.skipUnless(compose_available(), "docker compose not available")
@@ -114,7 +134,7 @@ class ComposeContractTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         proc = subprocess.run(
             ["docker", "compose", "-f", str(REPO / "deployments/chronos-graph/compose.yaml"), "config", "--format", "json"],
-            capture_output=True, text=True, check=False, env={"PATH": "/usr/bin:/bin:" + str(Path(shutil.which("docker")).parent), **COMPOSE_ENV},
+            capture_output=True, text=True, check=False, env=compose_test_environment(),
         )
         if proc.returncode != 0:
             raise AssertionError(proc.stderr)
@@ -174,16 +194,35 @@ class ComposeContractTests(unittest.TestCase):
         del env["CHRONOS_DATA_DIR"]
         proc = subprocess.run(
             ["docker", "compose", "-f", str(REPO / "deployments/chronos-graph/compose.yaml"), "config"],
-            capture_output=True, text=True, check=False, env={"PATH": "/usr/bin:/bin:" + str(Path(shutil.which("docker")).parent), **env},
+            capture_output=True, text=True, check=False, env={**compose_base_environment(), **env},
         )
         self.assertNotEqual(proc.returncode, 0)
 
 
 class CliAdmissionTests(TempDirTestCase):
+    def test_compose_environment_preserves_home_and_docker_config_only(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"HOME": "/tmp/compose-home", "DOCKER_CONFIG": "/tmp/compose-docker", "CHRONOS_PRIVATE": "must-not-leak"},
+            clear=True,
+        ):
+            env = compose_test_environment()
+        self.assertEqual(env["HOME"], "/tmp/compose-home")
+        self.assertEqual(env["DOCKER_CONFIG"], "/tmp/compose-docker")
+        self.assertNotIn("CHRONOS_PRIVATE", env)
+        self.assertIn("CHRONOS_IMAGE", env)
+
     def test_admission_check_accepts_explicit_chronos_image(self) -> None:
         image_id = "sha256:" + "a" * 64
         args = cli.build_parser().parse_args(
             ["chronos-graph", "admission-check", "--action", "upgrade", "--image", image_id]
+        )
+        self.assertEqual(args.image, image_id)
+
+    def test_restore_check_accepts_explicit_chronos_image(self) -> None:
+        image_id = "sha256:" + "a" * 64
+        args = cli.build_parser().parse_args(
+            ["chronos-graph", "restore-check", "--target-dir", "/tmp/restore", "--image", image_id]
         )
         self.assertEqual(args.image, image_id)
 
@@ -208,6 +247,29 @@ class CliAdmissionTests(TempDirTestCase):
             result = cli._admission_check(dep, "start", image_id=image_id)
         self.assertEqual(result, 0)
         self.assertEqual(evaluate.call_args.args[1].image_id, image_id)
+
+    def test_admission_check_denies_start_without_selected_image(self) -> None:
+        admission_file = self.tmp / "admission.json"
+        write_json(admission_file, {})
+        dep = SimpleNamespace(
+            cfg={
+                "ETERNAL_SERVICE_ID": "chronos-graph",
+                "ETERNAL_ENVIRONMENT_ID": "pilot-synthetic",
+                "ETERNAL_HOST_ID": "fixture-host",
+                "ETERNAL_ADMISSION_FILE": str(admission_file),
+            },
+            state=SimpleNamespace(path=self.tmp / "state.json", load=lambda: {}),
+            host=SimpleNamespace(policy_path=self.tmp / "policy.yaml", hostname="fixture-host"),
+        )
+        with (
+            mock.patch("eternal.cli.evaluate_admission", return_value=[]) as evaluate,
+            mock.patch("eternal.cli.load_policy", return_value={}),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+        ):
+            result = cli._admission_check(dep, "start")
+        self.assertEqual(result, 4)
+        self.assertIn("DENY", stdout.getvalue())
+        evaluate.assert_not_called()
 
     def test_rollback_admission_check_uses_previous_image(self) -> None:
         previous = "sha256:" + "b" * 64

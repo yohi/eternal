@@ -42,8 +42,14 @@ class StateFile:
             raise EternalError(f"state file is unreadable: {self.path}") from None
         if not isinstance(data, dict) or data.get("schemaVersion") != 1:
             raise EternalError(f"state file has an unsupported format: {self.path}")
-        data.setdefault("artifacts", {})
-        data.setdefault("history", [])
+        if "artifacts" not in data:
+            data["artifacts"] = {}
+        if not isinstance(data["artifacts"], dict):
+            raise EternalError(f"state file artifacts must be an object: {self.path}")
+        if "history" not in data:
+            data["history"] = []
+        if not isinstance(data["history"], list):
+            raise EternalError(f"state file history must be a list: {self.path}")
         return data
 
     def save(self, data: dict[str, Any]) -> None:
@@ -154,12 +160,18 @@ def check_tailscale_serve(
         return False, ["UNKNOWN: tailscale serve status has an unexpected JSON type"]
     findings: list[str] = []
     ok = True
-    funnel = status.get("AllowFunnel") or {}
-    if not isinstance(funnel, dict):
-        return False, ["UNKNOWN: tailscale Serve funnel status has an unexpected JSON type"]
-    if any(bool(v) for v in funnel.values()):
-        ok = False
-        findings.append("Funnel is enabled on at least one endpoint (forbidden)")
+    funnel_sections = [status.get("AllowFunnel") or {}]
+    foreground = status.get("Foreground")
+    if foreground is not None:
+        if not isinstance(foreground, dict):
+            return False, ["UNKNOWN: tailscale Serve foreground status has an unexpected JSON type"]
+        funnel_sections.append(foreground.get("AllowFunnel") or {})
+    for funnel in funnel_sections:
+        if not isinstance(funnel, dict):
+            return False, ["UNKNOWN: tailscale Serve funnel status has an unexpected JSON type"]
+        if any(bool(v) for v in funnel.values()):
+            ok = False
+            findings.append("Funnel is enabled on at least one endpoint (forbidden)")
     expected = f"http://127.0.0.1:{backend_port}"
     matched = False
     web_config = status.get("Web") or {}

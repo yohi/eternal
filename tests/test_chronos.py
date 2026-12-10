@@ -7,6 +7,7 @@ import os
 import sqlite3
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from helpers import (
@@ -195,6 +196,15 @@ class PreflightTests(ChronosFixture):
         write_json(self.registry, doc, mode=0o440)
         self.assertFails("schema invalid")
 
+    def test_registry_directory_is_searchable_by_runtime_uid(self) -> None:
+        dep = self.dep()
+        dep.host.runtime_uid = self.uid + 1
+        dep.host.runtime_gid = self.creds.stat().st_gid
+        os.chmod(self.creds, 0o700)
+        self.assertTrue(any("not searchable" in failure for failure in dep.preflight().failures))
+        os.chmod(self.creds, 0o750)
+        self.assertFalse(any("not searchable" in failure for failure in dep.preflight().failures))
+
     def test_registry_dummy_hash_and_no_active(self) -> None:
         doc = registry_doc()
         doc["credentials"][0]["token_sha256"] = "0" * 64
@@ -225,6 +235,18 @@ class ConfigTests(ChronosFixture):
         self.config.write_text(text)
         with self.assertRaises(EternalError):
             self.dep()
+
+    def test_state_must_contain_data_and_backups_without_aliasing(self) -> None:
+        cases = (
+            (f"CHRONOS_STATE_DIR={self.state}", f"CHRONOS_STATE_DIR={self.data}/state"),
+            (f"CHRONOS_DATA_DIR={self.data}", f"CHRONOS_DATA_DIR={self.state}"),
+        )
+        for original, replacement in cases:
+            with self.subTest(replacement=replacement):
+                self.config.write_text(self.config.read_text().replace(original, replacement))
+                with self.assertRaises(EternalError):
+                    self.dep()
+                self.config.write_text(self.config.read_text().replace(replacement, original))
 
     def test_wildcard_ingress_host_refused(self) -> None:
         self.config.write_text(self.config.read_text().replace("cg-host.example.ts.net:8443", "*:8443"))
@@ -276,12 +298,39 @@ class LifecycleTests(ChronosFixture):
             dep.start(IMAGE_A)
         self.assertTrue(any("down" in a for a in self.runner.find("docker", "compose")))
 
+    def test_running_image_mismatch_reports_failed_stop(self) -> None:
+        dep = self.dep()
+        self.record_artifacts(dep, ["0000_system.sql"])
+        self.script_docker({"eternal/chronos-graph:aaaaaaaaaaaa": IMAGE_A}, IMAGE_B)
+
+        def compose(argv: list[str]) -> Result:
+            if "down" in argv:
+                return Result(1, "", "daemon unavailable")
+            return self._compose(argv)
+
+        self.runner.on(("docker", "compose"), compose)
+        with self.assertRaisesRegex(EternalError, "stop failed"):
+            dep.start(IMAGE_A)
+
     def test_start_refused_by_failed_preflight(self) -> None:
         dep = self.dep()
         self.record_artifacts(dep, ["0000_system.sql"])
         os.chmod(self.data, 0o777)
         with self.assertRaises(PreflightError):
             dep.start(IMAGE_A)
+
+    def test_restart_preflights_before_stopping_current_container(self) -> None:
+        dep = self.dep()
+        self.record_artifacts(dep, ["0000_system.sql"])
+        data = dep.state.load()
+        data["current"] = IMAGE_A
+        dep.state.save(data)
+        os.chmod(self.data, 0o777)
+
+        with self.assertRaises(PreflightError):
+            dep.restart()
+
+        self.assertFalse(any("down" in argv for argv in self.runner.find("docker", "compose")))
 
     def test_not_ready_reports_without_rollback(self) -> None:
         self.probe.responses["/readyz"] = ops.Probe(503, "{}")
@@ -301,6 +350,12 @@ class LifecycleTests(ChronosFixture):
         self.dep().stop()
         self.assertTrue(any("down" in a for a in self.runner.find("docker", "compose")))
 
+    def test_stop_serializes_with_other_lifecycle_operations(self) -> None:
+        dep = self.dep()
+        with dep._op_lock():
+            with self.assertRaisesRegex(EternalError, "another eternalctl operation"):
+                dep.stop()
+
     def test_container_list_failure_is_not_treated_as_stopped(self) -> None:
         self.runner.on(("docker", "compose"), Result(1, "", "daemon unavailable"))
         with self.assertRaisesRegex(EternalError, "container listing"):
@@ -313,6 +368,19 @@ class LifecycleTests(ChronosFixture):
 
 
 class CredentialTests(ChronosFixture):
+    def test_credential_update_uses_operation_lock(self) -> None:
+        dep = self.dep()
+        with dep._op_lock():
+            with self.assertRaisesRegex(EternalError, "another eternalctl operation"):
+                dep.credentials_add(
+                    cred_id="client-b",
+                    principal="operator",
+                    project="project-b",
+                    tools=["memory_search"],
+                    expires_at="2027-01-01T00:00:00Z",
+                    token_sha256="b" * 64,
+                )
+
     def test_registry_validator_matches_upstream_rules(self) -> None:
         self.assertEqual(validate_registry_doc(registry_doc()), [])
         bad = registry_doc()
@@ -468,6 +536,7 @@ class BackupRestoreTests(ChronosFixture):
         dep.state.save(data)
         target = self.tmp / "restore-check-target"
         target.mkdir(mode=0o700)
+        self.make_db(target / "memories.db", self.SCHEMA)
         self.runner.on(("docker", "inspect", "--format", "{{.State.Health.Status}}"), Result(0, "healthy\n"))
 
         dep.restore_check(target)
@@ -478,6 +547,37 @@ class BackupRestoreTests(ChronosFixture):
         self.assertEqual(run[run.index("--network") + 1], "none")
         self.assertNotIn("eternal/chronos-graph:aaaaaaaaaaaa", run)
 
+    def test_restore_check_accepts_selected_previous_image(self) -> None:
+        dep = self.dep()
+        self.record_artifacts(dep, ["0000_system.sql", "0001_initial.sql"], ["0000_system.sql"])
+        data = dep.state.load()
+        data["current"] = IMAGE_B
+        data["previous"] = IMAGE_A
+        dep.state.save(data)
+        target = self.tmp / "restore-check-previous"
+        target.mkdir(mode=0o700)
+        self.make_db(target / "memories.db", ["0000_system.sql", "0001_initial.sql"])
+        self.runner.on(("docker", "inspect", "--format", "{{.State.Health.Status}}"), Result(0, "healthy\n"))
+
+        dep.restore_check(target, IMAGE_A)
+
+        self.assertEqual(self.runner.find("docker", "run")[-1][-1], IMAGE_A)
+
+    def test_restore_check_rejects_data_schema_newer_than_selected_image(self) -> None:
+        dep = self.dep()
+        self.record_artifacts(dep, ["0000_system.sql"], ["0000_system.sql", "0001_initial.sql"])
+        data = dep.state.load()
+        data["current"] = IMAGE_B
+        dep.state.save(data)
+        target = self.tmp / "restore-check-incompatible-schema"
+        target.mkdir(mode=0o700)
+        self.make_db(target / "memories.db", ["0000_system.sql", "0001_initial.sql"])
+
+        with self.assertRaisesRegex(EternalError, "schema is newer"):
+            dep.restore_check(target, IMAGE_A)
+
+        self.assertEqual(self.runner.find("docker", "run"), [])
+
     def test_restore_check_reports_container_stop_failure(self) -> None:
         dep = self.dep()
         self.record_artifacts(dep, self.SCHEMA)
@@ -486,11 +586,31 @@ class BackupRestoreTests(ChronosFixture):
         dep.state.save(data)
         target = self.tmp / "restore-check-stop-failure"
         target.mkdir(mode=0o700)
+        self.make_db(target / "memories.db", self.SCHEMA)
         self.runner.on(("docker", "inspect", "--format", "{{.State.Health.Status}}"), Result(0, "healthy\n"))
         self.runner.on(("docker", "stop"), Result(1, "", "stop failed"))
 
         with self.assertRaisesRegex(EternalError, "stop"):
             dep.restore_check(target)
+
+    def test_restore_check_bounds_docker_inspect_and_stop(self) -> None:
+        dep = self.dep()
+        self.record_artifacts(dep, self.SCHEMA)
+        data = dep.state.load()
+        data["current"] = IMAGE_A
+        dep.state.save(data)
+        target = self.tmp / "restore-check-timeouts"
+        target.mkdir(mode=0o700)
+        self.make_db(target / "memories.db", self.SCHEMA)
+        self.runner.on(("docker", "inspect", "--format", "{{.State.Health.Status}}"), Result(0, "healthy\n"))
+
+        dep.restore_check(target)
+
+        inspect_timeout = next(timeout for argv, timeout in self.runner.timeouts if argv[:2] == ["docker", "inspect"])
+        stop_timeout = next(timeout for argv, timeout in self.runner.timeouts if argv[:2] == ["docker", "stop"])
+        self.assertGreater(inspect_timeout, 0)
+        self.assertLessEqual(inspect_timeout, float(dep.cfg["CHRONOS_READY_TIMEOUT_SECONDS"]))
+        self.assertGreater(stop_timeout, 0)
 
     def test_restore_refuses_newer_schema(self) -> None:
         self.make_db(self.data / "memories.db", [*self.SCHEMA, "0009_future.sql"])
@@ -541,6 +661,29 @@ class UpgradeRollbackTests(ChronosFixture):
         self.assertEqual(attempt["toImage"], IMAGE_B)
         self.assertEqual(attempt["backup"], data["preUpgradeBackup"])
 
+    def test_upgrade_preflights_target_before_stopping_current_container(self) -> None:
+        schema = ["0000_system.sql"]
+        dep = self.prepare(schema, schema, schema)
+        self.runner.on(("docker", "image", "inspect"), Result(1, "", "target image missing"))
+
+        with self.assertRaises(EternalError):
+            dep.upgrade(IMAGE_B)
+
+        self.assertFalse(any("down" in argv for argv in self.runner.find("docker", "compose")))
+
+    def test_rollback_preflights_target_before_stopping_current_container(self) -> None:
+        schema = ["0000_system.sql"]
+        dep = self.prepare(schema, schema, schema)
+        data = dep.state.load()
+        data["previous"] = IMAGE_B
+        dep.state.save(data)
+        self.runner.on(("docker", "image", "inspect"), Result(1, "", "target image missing"))
+
+        with self.assertRaises(EternalError):
+            dep.rollback()
+
+        self.assertFalse(any("down" in argv for argv in self.runner.find("docker", "compose")))
+
     def test_rollback_with_same_schema(self) -> None:
         schema = ["0000_system.sql"]
         dep = self.prepare(schema, schema, schema)
@@ -575,8 +718,11 @@ class GuardAndIngressTests(ChronosFixture):
                     return Result(1, "")
                 return Result(0, "\n".join(rules[chain]) + "\n")
             if operation == "-D":
-                rule = f"-A {chain} {' '.join(argv[3:])}"
-                rules[chain].remove(rule)
+                if len(argv) == 4 and argv[3].isdigit():
+                    rules[chain].pop(int(argv[3]) - 1)
+                else:
+                    rule = f"-A {chain} {' '.join(argv[3:])}"
+                    rules[chain].remove(rule)
                 return Result(0)
             if operation == "-I":
                 position = int(argv[3]) - 1
@@ -671,6 +817,24 @@ class GuardAndIngressTests(ChronosFixture):
         self.dep().egress_guard_apply()
         self.assertEqual(len(self.runner.find("iptables", "-I")), inserts)
         self.assertEqual(len(self.runner.find("iptables", "-D")), deletes)
+
+    def test_guard_apply_preserves_existing_rule_if_reinsertion_fails(self) -> None:
+        rules = self.valid_firewall_rules()
+        rules["DOCKER-USER"].append(GUARD["DOCKER-USER"])
+        rules["DOCKER-USER"].insert(0, "-A DOCKER-USER -j RETURN")
+        self.configure_firewall(rules)
+        original_run = self.runner.run
+
+        def fail_guard_insert(argv: list[str], **kwargs: Any) -> Result:
+            if argv[:3] == ["iptables", "-I", "DOCKER-USER"]:
+                raise EternalError("injected insert failure")
+            return original_run(argv, **kwargs)
+
+        with mock.patch.object(self.runner, "run", side_effect=fail_guard_insert):
+            with self.assertRaisesRegex(EternalError, "injected insert failure"):
+                self.dep().egress_guard_apply()
+
+        self.assertIn(GUARD["DOCKER-USER"], rules["DOCKER-USER"])
 
     def test_ingress_check(self) -> None:
         dep = self.dep()

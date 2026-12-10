@@ -66,7 +66,9 @@ def build_parser() -> argparse.ArgumentParser:
             r = ops.add_parser("restore", help="prepare an isolated restore directory (never the live one)")
             r.add_argument("--backup", type=Path, required=True)
             r.add_argument("--target-dir", type=Path, required=True)
-            ops.add_parser("restore-check").add_argument("--target-dir", type=Path, required=True)
+            rc = ops.add_parser("restore-check")
+            rc.add_argument("--target-dir", type=Path, required=True)
+            rc.add_argument("--image", help="admitted image ID to validate restored data against")
             ops.add_parser("upgrade").add_argument("--image", required=True)
             eg = ops.add_parser("egress-guard").add_subparsers(dest="guard_op", required=True)
             eg.add_parser("check")
@@ -128,8 +130,11 @@ def _admission_check(dep, action: str, image_id: str | None = None) -> int:  # n
         state = dep.state.load() if dep.state.path.exists() else {}
         if action == "rollback":
             selected_image = state.get("previous")
-        elif action in {"start", "upgrade"} and image_id:
-            selected_image = image_id
+        elif action in {"start", "upgrade", "restore"}:
+            selected_image = image_id or state.get("current")
+            if not selected_image:
+                print(f"DENY no image selected for {action} admission check")
+                return 4
         else:
             selected_image = state.get("current")
         ctx_kwargs = {"image_id": selected_image} if selected_image else {}
@@ -183,7 +188,7 @@ def cmd_chronos(args: argparse.Namespace) -> int:
     elif op == "restore":
         dep.restore(args.backup, args.target_dir)
     elif op == "restore-check":
-        dep.restore_check(args.target_dir)
+        dep.restore_check(args.target_dir, args.image)
     elif op == "upgrade":
         dep.upgrade(args.image)
     elif op == "rollback":

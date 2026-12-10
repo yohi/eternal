@@ -18,7 +18,20 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from helpers import GIB, HOSTNAME, IMAGE_A, REPO, TOKEN_HASH_A, FakeClock, ProbeScript, TempDirTestCase, admission_doc, write_env, write_json, write_mountinfo
+from helpers import (
+    GIB,
+    HOSTNAME,
+    IMAGE_A,
+    TOKEN_HASH_A,
+    FakeClock,
+    ProbeScript,
+    TempDirTestCase,
+    admission_doc,
+    generate_test_tls_material,
+    write_env,
+    write_json,
+    write_mountinfo,
+)
 
 from eternal import chronos, nexus, ops
 from eternal.common import Result, Runner
@@ -187,8 +200,9 @@ class NexusRootTests(TempDirTestCase):
         ensure_dir(dep.proxy_dir, mode=0o750, uid=0, gid=self.proxy_account.pw_gid)
         ca_file = dep.config_dir / "ollama-ca.pem"
         server_file = dep.proxy_dir / "ollama-server.pem"
-        ca_file.write_bytes((REPO / "tests/fixtures/ollama-tls/ca.pem").read_bytes())
-        server_file.write_bytes((REPO / "tests/fixtures/ollama-tls/server.pem").read_bytes())
+        test_ca, test_server = generate_test_tls_material(self.tmp / "tls-material")
+        ca_file.write_bytes(test_ca.read_bytes())
+        server_file.write_bytes(test_server.read_bytes())
         os.chown(ca_file, 0, self.account.pw_gid)
         os.chmod(ca_file, 0o440)
         os.chown(server_file, 0, self.proxy_account.pw_gid)

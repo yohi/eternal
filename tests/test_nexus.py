@@ -22,6 +22,7 @@ from helpers import (
     TempDirTestCase,
     admission_doc,
     fake_account,
+    generate_test_tls_material,
     write_env,
     write_json,
     write_mountinfo,
@@ -267,6 +268,13 @@ class ConfigTests(NexusFixture):
 
 
 class TokenTests(NexusFixture):
+    def test_token_updates_use_operation_lock(self) -> None:
+        dep = self.dep()
+        dep.secrets_dir.mkdir()
+        with dep._op_lock():  # noqa: SLF001
+            with self.assertRaisesRegex(EternalError, "another eternalctl operation"):
+                dep.tokens_add("locked", TOKEN_HASH_A, None, None)
+
     def test_validation(self) -> None:
         self.assertEqual(validate_token_doc(token_doc(), WORKSPACE), [])
         self.assertEqual(validate_token_doc(token_doc(tools=["grep_search"], notAfter="2027-06-30T00:00:00.000Z"), WORKSPACE), [])
@@ -309,11 +317,12 @@ class PreflightTests(NexusFixture):
         dep.proxy_dir.mkdir()
         os.chmod(dep.config_dir, 0o750)
         os.chmod(dep.proxy_dir, 0o750)
+        ca_file, server_file = generate_test_tls_material(self.tmp / "tls-material")
         (dep.config_dir / "ollama-ca.pem").write_bytes(
-            (REPO / "tests/fixtures/ollama-tls/ca.pem").read_bytes()
+            ca_file.read_bytes()
         )
         (dep.proxy_dir / "ollama-server.pem").write_bytes(
-            (REPO / "tests/fixtures/ollama-tls/server.pem").read_bytes()
+            server_file.read_bytes()
         )
         os.chmod(dep.config_dir / "ollama-ca.pem", 0o440)
         os.chmod(dep.proxy_dir / "ollama-server.pem", 0o640)
@@ -337,6 +346,19 @@ class PreflightTests(NexusFixture):
         (storage / "remote-binding.json").write_text("[]")
         checks = dep.preflight()
         self.assertTrue(any("storage is bound" in failure for failure in checks.failures))
+
+    def test_preflight_checks_existing_storage_mount_and_capacity(self) -> None:
+        dep = self.dep()
+        storage = dep.storage_dir()
+        storage.mkdir(parents=True, mode=0o700)
+        self.host.mountinfo = write_mountinfo(self.tmp / "mountinfo", {"/": "ext4", str(storage): "nfs4"})
+        free_paths: list[Path] = []
+        self.host.free_fn = lambda path: free_paths.append(path) or 100 * GIB
+
+        checks = dep.preflight(check_ollama=False)
+
+        self.assertTrue(any("storage filesystem nfs4" in failure for failure in checks.failures), checks.failures)
+        self.assertIn(storage, free_paths)
 
     def test_ollama_and_model(self) -> None:
         self.probe.responses["/api/tags"] = ops.Probe(None, "")
@@ -436,7 +458,30 @@ class PreflightTests(NexusFixture):
         with self.assertRaises(PreflightError):
             with mock.patch("eternal.nexus.atomic_write"):
                 dep._start_locked({}, RELEASE, COMMIT)  # noqa: SLF001
-        self.assertEqual(events, ["start:eternal-nexus-ollama-tls.service", "probe", "stop:eternal-nexus-ollama-tls.service"])
+        self.assertEqual(events[0], "start:eternal-nexus-ollama-tls.service")
+        self.assertGreater(events.count("probe"), 1)
+        self.assertEqual(events[-1], "stop:eternal-nexus-ollama-tls.service")
+
+    def test_start_retries_tls_proxy_until_ollama_is_ready(self) -> None:
+        dep = self.dep()
+        dep._write_configs = mock.Mock()  # noqa: SLF001
+        dep._ensure_storage = mock.Mock()  # noqa: SLF001
+        dep.preflight = mock.Mock(return_value=Checks())
+        dep.wait_ready = mock.Mock()
+        probes = iter(
+            (
+                ops.Probe(None, "", "connection refused"),
+                ops.Probe(None, "", "connection refused"),
+                ops.Probe(200, '{"models":[{"name":"nomic-embed-text:latest"}]}'),
+            )
+        )
+        dep.host.tls_probe = mock.Mock(side_effect=lambda *_args, **_kwargs: next(probes))
+        self.runner.on(("systemctl",), Result(0))
+
+        with mock.patch("eternal.nexus.atomic_write"):
+            dep._start_locked({}, RELEASE, COMMIT)  # noqa: SLF001
+
+        self.assertEqual(dep.host.tls_probe.call_count, 3)
 
     def test_start_stops_proxy_after_probe_exception(self) -> None:
         dep = self.dep()
@@ -769,6 +814,55 @@ class LifecycleTests(NexusFixture):
         dep.restart()
         dep._start_locked.assert_called_once()  # noqa: SLF001
 
+    def test_upgrade_preflights_release_before_stopping_service(self) -> None:
+        dep = self.dep()
+        dep._admit = mock.Mock()  # noqa: SLF001
+        dep.preflight = mock.Mock(return_value=Checks(failures=["release integrity failed"]))
+
+        with self.assertRaises(EternalError):
+            dep.upgrade(RELEASE)
+
+        self.assertEqual(self.runner.find("systemctl", "stop"), [])
+
+    def test_rollback_loads_and_selects_state_after_acquiring_lock(self) -> None:
+        dep = self.dep()
+        dep.state_dir.mkdir()
+        data = dep.state.load()
+        data["previous"] = {"release": RELEASE, "commit": COMMIT}
+        data["current"] = {"release": RELEASE, "commit": "2" * 40}
+        dep.state.save(data)
+        lock_held = False
+        original_load = dep.state.load
+
+        class ChangingLock:
+            def __enter__(self):
+                nonlocal lock_held
+                lock_held = True
+                latest = original_load()
+                latest["previous"] = {"release": RELEASE, "commit": "3" * 40}
+                dep.state.save(latest)
+                dep.cfg["NX_APPROVED_COMMIT"] = "3" * 40
+
+            def __exit__(self, *_args):
+                nonlocal lock_held
+                lock_held = False
+
+        def guarded_load():
+            if not lock_held:
+                raise AssertionError("rollback read state before acquiring its operation lock")
+            return original_load()
+
+        dep.state.load = guarded_load
+        dep._op_lock = lambda: ChangingLock()  # noqa: SLF001
+        dep._admit = mock.Mock()  # noqa: SLF001
+        dep._stop_and_verify = mock.Mock()  # noqa: SLF001
+        dep._git = mock.Mock(return_value=Result(0, "3" * 40 + "\n"))  # noqa: SLF001
+        dep._start_locked = mock.Mock()  # noqa: SLF001
+
+        dep.rollback()
+
+        self.assertEqual(dep._start_locked.call_args.args[2], "3" * 40)  # noqa: SLF001
+
     def test_start_and_prepare_refuse_to_change_active_service_configuration(self) -> None:
         for operation in ("start", "prepare"):
             with self.subTest(operation=operation):
@@ -869,6 +963,21 @@ class DigestTests(TempDirTestCase):
 
 
 class ReleaseInstallTests(NexusFixture):
+    def test_install_validates_state_before_building_release(self) -> None:
+        dep = self.dep()
+        dep._admit = mock.Mock()  # noqa: SLF001
+        dep.state_dir.mkdir(mode=0o700)
+        dep.state.path.write_text(json.dumps({"schemaVersion": 1, "artifacts": [], "history": []}))
+
+        with (
+            mock.patch("eternal.nexus.ensure_dir", side_effect=lambda path, **_kwargs: path.mkdir(exist_ok=True)),
+            self.assertRaisesRegex(EternalError, "artifacts"),
+        ):
+            dep.install_release()
+
+        self.assertEqual(self.runner.find("docker", "build"), [])
+        self.assertFalse(dep.release_dir().exists())
+
     def test_install_repairs_missing_record_for_valid_existing_release(self) -> None:
         dep = self.dep()
         dep._admit = mock.Mock()  # noqa: SLF001
