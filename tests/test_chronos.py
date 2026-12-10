@@ -28,7 +28,7 @@ from helpers import (
 )
 
 from eternal import ops
-from eternal.chronos import ChronosDeployment, Host, _copy_fsync, _is_guard_rule, validate_registry_doc
+from eternal.chronos import ChronosDeployment, Host, _copy_fsync, _is_guard_rule, _sqlite_backup, validate_registry_doc
 from eternal.common import AdmissionError, Checks, EternalError, PreflightError, Result
 
 GUARD = {
@@ -501,6 +501,30 @@ class BackupRestoreTests(ChronosFixture):
         self.assertTrue(first.is_file())
         self.assertTrue(second.is_file())
 
+    def test_backup_retries_if_destination_is_created_after_collision_check(self) -> None:
+        self.make_db(self.data / "memories.db", self.SCHEMA)
+        self.script_docker({}, IMAGE_A)
+        dep = self.dep()
+        original_backup = _sqlite_backup
+        attempts = 0
+
+        def race_once(source: Path, destination: Path) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                destination.write_bytes(b"created concurrently")
+                raise FileExistsError(destination)
+            original_backup(source, destination)
+
+        with (
+            mock.patch("eternal.chronos.ops.utc_stamp", return_value="20261211T120000Z"),
+            mock.patch("eternal.chronos._sqlite_backup", side_effect=race_once),
+        ):
+            backup = dep.backup("race")
+
+        self.assertEqual(backup.name, "chronos-20261211T120000Z-race-1.db")
+        self.assertEqual((self.backups / "chronos-20261211T120000Z-race.db").read_bytes(), b"created concurrently")
+
     def test_isolated_restore(self) -> None:
         self.make_db(self.data / "memories.db", self.SCHEMA)
         self.script_docker({}, IMAGE_A)
@@ -591,6 +615,28 @@ class BackupRestoreTests(ChronosFixture):
         self.runner.on(("docker", "stop"), Result(1, "", "stop failed"))
 
         with self.assertRaisesRegex(EternalError, "stop"):
+            dep.restore_check(target)
+
+    def test_restore_check_reports_cleanup_failure_after_readiness_exception(self) -> None:
+        dep = self.dep()
+        self.record_artifacts(dep, self.SCHEMA)
+        data = dep.state.load()
+        data["current"] = IMAGE_A
+        dep.state.save(data)
+        target = self.tmp / "restore-check-readiness-exception"
+        target.mkdir(mode=0o700)
+        self.make_db(target / "memories.db", self.SCHEMA)
+
+        def fail_inspect(_argv: list[str]) -> Result:
+            raise EternalError("inspect failed")
+
+        self.runner.on(
+            ("docker", "inspect", "--format", "{{.State.Health.Status}}"),
+            fail_inspect,
+        )
+        self.runner.on(("docker", "stop"), Result(1, "", "stop failed"))
+
+        with self.assertRaisesRegex(EternalError, "inspect failed.*cleanup failed"):
             dep.restore_check(target)
 
     def test_restore_check_bounds_docker_inspect_and_stop(self) -> None:

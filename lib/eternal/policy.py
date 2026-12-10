@@ -12,7 +12,7 @@ import re
 import socket
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
 
@@ -301,7 +301,7 @@ def _evaluate_dependencies(
     for dep_id in sorted(required_set - provided.keys()):
         failures.append(f"required dependency '{dep_id}' is missing")
 
-    total = Decimal("0")
+    fixed_monthly_costs: list[Decimal] = []
     for dep_id in sorted(required_set & provided.keys()):
         dep = provided[dep_id]
         label = f"dependency '{dep_id}'"
@@ -339,9 +339,16 @@ def _evaluate_dependencies(
         if billing == "fixed_subscription":
             if dep.get("ownerApproved") is not True:
                 failures.append(f"{label} fixed subscription is not Owner-approved")
-            total += monthly
-            if not total.is_finite():
-                failures.append("fixed subscriptions total is not finite")
+            fixed_monthly_costs.append(monthly)
+    total = Decimal("0")
+    if fixed_monthly_costs:
+        nonzero_costs = [amount for amount in fixed_monthly_costs if amount]
+        min_exponent = min(amount.as_tuple().exponent for amount in fixed_monthly_costs)
+        max_adjusted = max((amount.adjusted() for amount in nonzero_costs), default=0)
+        precision = max(28, max_adjusted - min_exponent + len(str(len(fixed_monthly_costs))) + 1)
+        with localcontext() as context:
+            context.prec = precision
+            total = sum(fixed_monthly_costs, Decimal("0"))
     budget = _finite_nonnegative(policy.get("fixed_monthly_budget_usd"))
     if budget is None:
         failures.append("fixed monthly budget is invalid")

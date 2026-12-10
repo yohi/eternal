@@ -70,9 +70,9 @@ def tracked_files() -> list[Path]:
             check=False,
         )
     except OSError:
-        return []
+        raise RuntimeError("git check-ignore could not enumerate repository files") from None
     if ignored.returncode not in (0, 1):
-        return []
+        raise RuntimeError("git check-ignore failed while enumerating repository files")
     ignored_paths = set(ignored.stdout.split("\0"))
     return [path for path in paths if path.relative_to(REPO).as_posix() not in ignored_paths]
 
@@ -101,6 +101,29 @@ class TrackedFileTests(TempDirTestCase):
             files = tracked_files()
         self.assertNotIn(ignored, files)
         self.assertIn(visible, files)
+
+    def test_git_ignore_check_failure_is_not_reported_as_empty_file_list(self) -> None:
+        root = self.tmp
+        (root / "tracked.py").write_text("pass\n")
+
+        def fail_check_ignore(args, **kwargs):  # noqa: ANN001, ARG001
+            if args[3] == "ls-files":
+                return subprocess.CompletedProcess(args, 0, "tracked.py\n", "")
+            return subprocess.CompletedProcess(args, 2, "", "git check-ignore failed")
+
+        def raise_check_ignore(args, **kwargs):  # noqa: ANN001, ARG001
+            if args[3] == "ls-files":
+                return subprocess.CompletedProcess(args, 0, "tracked.py\n", "")
+            raise OSError("git check-ignore unavailable")
+
+        for failed_run in (fail_check_ignore, raise_check_ignore):
+            with self.subTest(failure=failed_run.__name__):
+                with (
+                    mock.patch(__name__ + ".REPO", root),
+                    mock.patch("test_static.subprocess.run", side_effect=failed_run),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "check-ignore"):
+                        tracked_files()
 
 
 def compose_base_environment() -> dict[str, str]:

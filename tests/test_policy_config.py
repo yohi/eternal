@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from decimal import Decimal
 import unittest
 from pathlib import Path
 
@@ -117,6 +118,32 @@ class AdmissionTests(TempDirTestCase):
             action="build",
         )
         require_admission(admission_path, build_ctx, policy_path=policy_path, hostname=HOSTNAME)
+
+    def test_decimal_sum_beyond_context_precision_is_over_budget(self) -> None:
+        doc = copy.deepcopy(self.doc)
+        for dep_id, amount in (
+            ("host_compute", Decimal("0.1")),
+            ("chronos_build_downloads", Decimal("0.20000000000000000000000000001")),
+        ):
+            dependency = next(dep for dep in doc["dependencies"] if dep.get("id") == dep_id)
+            dependency.update(
+                {
+                    "billing": "fixed_subscription",
+                    "monthlyUsd": amount,
+                    "ownerApproved": True,
+                    "evidence": "fixture: approved fixed price",
+                }
+            )
+        build_ctx = AdmissionContext(
+            service="chronos-graph",
+            environment="pilot-synthetic",
+            host_id=HOSTNAME,
+            action="build",
+        )
+        policy = copy.deepcopy(self.policy)
+        policy["fixed_monthly_budget_usd"] = Decimal("0.30")
+        failures = evaluate_admission(doc, build_ctx, policy, hostname=HOSTNAME)
+        self.assertTrue(any("exceeds" in failure for failure in failures))
 
     def test_unhashable_owner_action_is_rejected_without_exception(self) -> None:
         doc = copy.deepcopy(self.doc)

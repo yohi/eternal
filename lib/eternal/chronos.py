@@ -742,26 +742,42 @@ class ChronosDeployment:
         data = self.state.load()
         tag = self._current_tag(data)
         base_name = f"chronos-{ops.utc_stamp()}-{label}"
-        name = f"{base_name}.db"
-        collision = 1
-        while (self.backup_dir / name).exists() or (self.backup_dir / name).with_suffix(".json").exists():
-            name = f"{base_name}-{collision}.db"
-            collision += 1
-        dest = self.backup_dir / name
-        if self.running_container(tag):
-            staging = self.data_dir / f".eternal-backup-{name}"
-            # Upstream online backup API on a separate read-only connection, inside the container.
-            self.compose(tag, "exec", "-T", CONTAINER_SERVICE, "context-store-remote", "backup", "--output", f"/data/{staging.name}")
-            if not staging.is_file():
-                raise EternalError("upstream backup did not produce the expected file")
+        collision = 0
+        is_running = self.running_container(tag)
+        while True:
+            name = f"{base_name}-{collision}.db" if collision else f"{base_name}.db"
+            dest = self.backup_dir / name
+            if dest.exists() or dest.with_suffix(".json").exists():
+                collision += 1
+                continue
             try:
-                _copy_fsync(staging, dest)
-            finally:
-                staging.unlink(missing_ok=True)
-            method = "online-upstream"
-        else:
-            _sqlite_backup(db, dest)
-            method = "offline-sqlite-backup-api"
+                if is_running:
+                    staging = self.data_dir / f".eternal-backup-{name}"
+                    # Upstream online backup API on a separate read-only connection, inside the container.
+                    self.compose(
+                        tag,
+                        "exec",
+                        "-T",
+                        CONTAINER_SERVICE,
+                        "context-store-remote",
+                        "backup",
+                        "--output",
+                        f"/data/{staging.name}",
+                    )
+                    if not staging.is_file():
+                        raise EternalError("upstream backup did not produce the expected file")
+                    try:
+                        _copy_fsync(staging, dest)
+                    finally:
+                        staging.unlink(missing_ok=True)
+                    method = "online-upstream"
+                else:
+                    _sqlite_backup(db, dest)
+                    method = "offline-sqlite-backup-api"
+            except FileExistsError:
+                collision += 1
+                continue
+            break
         os.chmod(dest, 0o600)
         manifest = self._verify_backup_file(dest)
         manifest.update({"method": method, "sourceImageId": data.get("current"), "createdAt": ops.utc_iso()})
@@ -875,6 +891,7 @@ class ChronosDeployment:
                 ]
             )
             stop_error: str | None = None
+            readiness_error: Exception | None = None
             try:
                 def healthy() -> bool:
                     remaining = deadline - self.host.clock()
@@ -893,6 +910,8 @@ class ChronosDeployment:
                     sleep=self.host.sleep,
                     clock=self.host.clock,
                 )
+            except Exception as exc:
+                readiness_error = exc
             finally:
                 try:
                     stopped = runner.run(["docker", "stop", "--timeout", "60", name], check=False, timeout=65)
@@ -900,6 +919,10 @@ class ChronosDeployment:
                         stop_error = "docker stop exited unsuccessfully"
                 except EternalError as exc:
                     stop_error = str(exc)
+            if readiness_error is not None:
+                if stop_error:
+                    raise EternalError(f"{readiness_error}; cleanup failed: {stop_error}") from readiness_error
+                raise readiness_error
             if not healthy:
                 message = "restored data did not become ready in the isolated check"
                 if stop_error:
