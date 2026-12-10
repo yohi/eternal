@@ -13,7 +13,7 @@ Eternal manages the operator-owned deployment environment independently of the p
 
 Start with the [architecture](docs/architecture.md) and [cost policy](policies/cost-policy.yaml). For a concrete service, identify its upstream release, target environment, authorization boundary, persistence needs, and billing terms before adding any deployment configuration.
 
-ChronosGraph remains the first deployment candidate. Nexus v3.0.0 provides a released Managed Remote pilot and a versioned [Eternal integration contract](https://github.com/yohi/nexus/blob/v3.0.0/docs/remote/eternal-integration-contract.md); Eternal has not yet deployed or verified it. See [Nexus integration](docs/architecture.md#nexus-integration).
+ChronosGraph v3.3.1 and Nexus v3.0.0 provide released remote MCP pilots and versioned upstream deployment contracts. ChronosGraph remains the first deployment candidate. Eternal has not yet admitted or deployed either service. See the [ChronosGraph pilot](docs/architecture.md#first-pilot-chronosgraph) and [Nexus integration](docs/architecture.md#nexus-integration).
 
 ## Documentation
 

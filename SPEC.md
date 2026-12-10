@@ -71,7 +71,12 @@ Owner approval is required independently for provisioning, data transfer, exposu
 
 ### 4.1 ChronosGraph
 
-ChronosGraph remains the first deployment candidate. The proposed pilot is documented in [architecture](docs/architecture.md#first-pilot-chronosgraph). The upstream must establish remote transport, explicit project identity and authorization, supported client credentials and lifecycle, and compatible local persistence/embedding behavior before exposure. The existing stdio contract is not a remote deployment artifact.
+ChronosGraph remains the first deployment candidate. [ChronosGraph #386](https://github.com/yohi/chronos-graph/issues/386) is closed for the remote pilot first released in v3.3.0; the [v3.3.1 remote MCP contract](https://github.com/yohi/chronos-graph/blob/v3.3.1/docs/remote-mcp.md) is the integration reference. The upstream reports automated SDK/application and actual OpenCode 2.4.2 acceptance for the original pilot; Eternal admission (Stage D) remains outstanding. The default stdio mode remains independent.
+
+- Use the upstream opt-in `context-store-remote` interface, stateless Streamable HTTP and scoped static Bearer credentials. The pilot exposes only `memory_save` and `memory_search` in the server-bound authorized project. Preserve credential, Host/Origin and tool authorization boundaries; do not assume general OAuth or multi-tenant support.
+- Select a pinned source build or admitted immutable artifact under §3.2. Preserve upstream non-root UID/GID, read-only root, dedicated host-local SQLite volume with one writer, pinned offline local embedding model and private ingress. Mount the credential directory read-only rather than the registry file itself, so atomic replacement and next-request revocation work as specified. Keep health endpoints private and block runtime egress.
+- Use the upstream backup/restore and forward-only migration contract. Do not treat a save timeout as a confirmed failure or retry it blindly; cancellation and forced termination have documented limits. Review upstream SDK advisory mitigations, log-boundary limitations and resource needs for the admitted artifact and data scope.
+- Verify the exact artifact, environment, selected client configuration and TLS, credential lifecycle, persistence and recovery, security and billing eligibility under §3 before deployment. Synthetic-data pilot only unless a separate real-data admission decision is made. See [architecture](docs/architecture.md#first-pilot-chronosgraph) and [Eternal #2](https://github.com/yohi/eternal/issues/2).
 
 ### 4.2 Nexus
 
