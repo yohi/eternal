@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "service": "chronos-graph",
+  "status": "CANDIDATE_NOT_ADMITTED",
+  "source": {
+    "repository": "https://github.com/yohi/chronos-graph.git",
+    "tag": "v3.3.1",
+    "commit": "6f9ed86f2b157e8cfb86287934b458a36624f26f"
+  },
+  "build": {
+    "dockerfile": "docker/remote/Dockerfile",
+    "baseImage": "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+    "modelRevision": "18b60fb8c2b9df296fb4212bb7d23ef94e579cd3",
+    "modelName": "cl-nagoya/ruri-v3-310m",
+    "embeddingDimension": 768,
+    "lockfile": "uv.lock",
+    "imageRepository": "eternal/chronos-graph",
+    "downloadDestinations": [
+      "github.com (source)",
+      "registry-1.docker.io and its CDN (pinned base image)",
+      "pypi.org and files.pythonhosted.org (uv.lock wheels, CUDA-enabled torch)",
+      "huggingface.co and its CDN (pinned model revision)"
+    ]
+  },
+  "runtime": {
+    "entrypoint": "context-store-remote",
+    "uid": 10001,
+    "gid": 10001,
+    "containerPort": 8765,
+    "mcpPath": "/mcp",
+    "tools": ["memory_save", "memory_search"],
+    "protocolRevisions": ["2025-11-25", "2025-06-18", "2025-03-26"]
+  },
+  "upstreamEvidence": {
+    "contract": "https://github.com/yohi/chronos-graph/blob/v3.3.1/docs/remote-mcp.md",
+    "measuredImageSize": "10.4 GB uncompressed / 3.5 GB content (upstream, 2026-12-10)",
+    "knownCiState": "build/publish and CodeQL succeeded; SonarCloud Scan failed (cause not established)"
+  }
+}

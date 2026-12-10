@@ -1,0 +1,7 @@
+{
+  // Central yohi Markdown rule: soft wrap is preferred; do not hard wrap lines.
+  "config": {
+    "MD013": false
+  },
+  "ignores": ["node_modules/**", ".codegraph/**", ".nexus/**"]
+}

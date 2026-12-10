@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "service": "chronos-graph",
+  "environment": "pilot-synthetic",
+  "host": "REPLACE-WITH-HOSTNAME",
+  "ownerDecision": {
+    "approved": false,
+    "approvedBy": "",
+    "approvedAt": "",
+    "actions": []
+  },
+  "dataScope": "synthetic",
+  "artifact": {
+    "approvedImageIds": []
+  },
+  "build": {
+    "egressApproved": false
+  },
+  "exposure": {
+    "mode": "tailscale-serve",
+    "approved": false,
+    "funnel": false,
+    "public": false
+  },
+  "dependencies": [
+    {
+      "name": "operator-owned host (compute, storage, power)",
+      "provider": "compute.self_hosted",
+      "billing": "existing_fixed",
+      "monthlyUsd": 0,
+      "variableCharges": false,
+      "evidence": ""
+    },
+    {
+      "name": "tailscale (private ingress)",
+      "billing": "unknown",
+      "monthlyUsd": 0,
+      "variableCharges": false,
+      "evidence": ""
+    },
+    {
+      "name": "build-time downloads (GitHub, Docker Hub, PyPI, Hugging Face)",
+      "billing": "unknown",
+      "monthlyUsd": 0,
+      "variableCharges": false,
+      "evidence": ""
+    }
+  ]
+}

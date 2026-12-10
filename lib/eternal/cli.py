@@ -1,0 +1,302 @@
+"""eternalctl command line interface."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .common import EternalError
+from .policy import AdmissionContext, evaluate_admission, load_policy
+
+DEFAULT_CONFIG = {"chronos-graph": "/etc/eternal/chronos-graph.env", "nexus": "/etc/eternal/nexus.env"}
+
+
+def _read_hash_from_stdin() -> str:
+    if sys.stdin.isatty():
+        sys.stderr.write("paste the SHA-256 hash (not the token), then Enter: ")
+    value = sys.stdin.readline().strip()
+    if not value:
+        raise EternalError("no hash provided on stdin")
+    return value
+
+
+def _print_checks(checks) -> None:  # noqa: ANN001
+    for item in checks.passed:
+        print(f"PASS {item}")
+    for item in checks.failures:
+        print(f"FAIL {item}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="eternalctl", description="Eternal deployment operations (fail-closed).")
+    sub = parser.add_subparsers(dest="service", required=True)
+
+    policy = sub.add_parser("policy-check", help="validate the canonical cost policy against enforced invariants")
+    policy.set_defaults(func=cmd_policy_check)
+
+    for service in ("chronos-graph", "nexus"):
+        sp = sub.add_parser(service)
+        sp.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG[service]), help="host-local configuration file")
+        ops = sp.add_subparsers(dest="op", required=True)
+        p = ops.add_parser("preflight", help="run fail-closed host checks without changing anything")
+        if service == "chronos-graph":
+            p.add_argument("--build", action="store_true", help="check build prerequisites instead of runtime")
+        ops.add_parser("admission-check", help="evaluate admission for an action").add_argument("--action", required=True)
+        ops.add_parser("start")
+        ops.add_parser("stop")
+        ops.add_parser("restart")
+        ops.add_parser("status")
+        ops.add_parser("health")
+        ops.add_parser("rollback")
+        ing = ops.add_parser("ingress").add_subparsers(dest="ingress_op", required=True)
+        ing.add_parser("plan", help="print the Tailscale Serve commands for Owner execution")
+        ing.add_parser("check", help="read-only verification of the Serve mapping and Funnel state")
+        if service == "chronos-graph":
+            ops.choices["start"].add_argument("--image", help="admitted image ID (sha256:...)")
+            ops.add_parser("build", help="build the pinned upstream artifact (downloads; needs build admission)")
+            b = ops.add_parser("backup")
+            b.add_argument("--label", default="manual")
+            ops.add_parser("verify-backup").add_argument("file", type=Path)
+            r = ops.add_parser("restore", help="prepare an isolated restore directory (never the live one)")
+            r.add_argument("--backup", type=Path, required=True)
+            r.add_argument("--target-dir", type=Path, required=True)
+            ops.add_parser("restore-check").add_argument("--target-dir", type=Path, required=True)
+            ops.add_parser("upgrade").add_argument("--image", required=True)
+            eg = ops.add_parser("egress-guard").add_subparsers(dest="guard_op", required=True)
+            eg.add_parser("check")
+            eg.add_parser("apply")
+            cr = ops.add_parser("credentials").add_subparsers(dest="cred_op", required=True)
+            cr.add_parser("validate")
+            cr.add_parser("init").add_argument("--project", action="append", required=True)
+            add = cr.add_parser("add", help="add a credential; the token SHA-256 is read from stdin")
+            add.add_argument("--id", required=True)
+            add.add_argument("--principal", required=True)
+            add.add_argument("--project", required=True)
+            add.add_argument("--tools", default="memory_save,memory_search")
+            add.add_argument("--expires-at", required=True)
+            cr.add_parser("revoke").add_argument("--id", required=True)
+            cr.add_parser("remove").add_argument("--id", required=True)
+        else:
+            ops.add_parser("install-release", help="build and install the pinned release (needs build admission)")
+            ops.add_parser("prepare", help="create directories, dedicated clone and witness directory")
+            ops.add_parser("update-commit").add_argument("--commit", required=True)
+            ops.add_parser("upgrade").add_argument("--release", required=True)
+            ops.add_parser("backup")
+            r = ops.add_parser("restore", help="extract an operator-state archive into an isolated directory")
+            r.add_argument("--archive", type=Path, required=True)
+            r.add_argument("--target-dir", type=Path, required=True)
+            rd = ops.add_parser("render")
+            rd.add_argument("what", choices=["unit", "remote-config", "runtime-config", "journald"])
+            tk = ops.add_parser("tokens").add_subparsers(dest="tok_op", required=True)
+            tk.add_parser("validate")
+            add = tk.add_parser("add", help="add a token; its SHA-256 is read from stdin")
+            add.add_argument("--id", required=True)
+            add.add_argument("--tools")
+            add.add_argument("--not-after")
+            tk.add_parser("remove").add_argument("--id", required=True)
+        sp.set_defaults(func=cmd_chronos if service == "chronos-graph" else cmd_nexus)
+    return parser
+
+
+def cmd_policy_check(args: argparse.Namespace) -> int:  # noqa: ARG001
+    policy = load_policy()
+    print(json.dumps({"policy": "valid", "fixedMonthlyBudgetUsd": policy["fixed_monthly_budget_usd"]}))
+    return 0
+
+
+def _admission_check(dep, action: str) -> int:  # noqa: ANN001
+    from .common import load_json
+
+    ctx_kwargs = {}
+    if dep.__class__.__name__ == "NexusDeployment":
+        ctx_kwargs = {
+            "release": dep.cfg["NX_RELEASE"],
+            "workspace_commit": dep.cfg["NX_APPROVED_COMMIT"],
+            "forbidden_providers": frozenset({"cloudflare.tunnel", "cloudflare.workers_paid", "cloudflare.containers"}),
+        }
+    else:
+        current = dep.state.load().get("current") if dep.state.path.exists() else None
+        ctx_kwargs = {"image_id": current} if current else {}
+    ctx = AdmissionContext(
+        service=dep.cfg["ETERNAL_SERVICE_ID"],
+        environment=dep.cfg["ETERNAL_ENVIRONMENT_ID"],
+        host_id=dep.cfg["ETERNAL_HOST_ID"],
+        action=action,
+        **ctx_kwargs,
+    )
+    failures = evaluate_admission(
+        load_json(Path(dep.cfg["ETERNAL_ADMISSION_FILE"]), "admission record"),
+        ctx,
+        load_policy(dep.host.policy_path),
+        hostname=dep.host.hostname,
+    )
+    for failure in failures:
+        print(f"DENY {failure}")
+    if not failures:
+        print(f"ADMIT {action}")
+    return 0 if not failures else 4
+
+
+def cmd_chronos(args: argparse.Namespace) -> int:
+    from .chronos import ChronosDeployment
+
+    dep = ChronosDeployment(args.config)
+    op = args.op
+    if op == "preflight":
+        checks = dep.preflight(for_build=args.build)
+        _print_checks(checks)
+        return 0 if not checks.failures else 3
+    if op == "admission-check":
+        return _admission_check(dep, args.action)
+    if op == "build":
+        dep.build()
+    elif op == "start":
+        dep.start(args.image)
+    elif op == "stop":
+        dep.stop()
+    elif op == "restart":
+        dep.restart()
+    elif op == "status":
+        print(json.dumps(dep.status(), indent=2))
+    elif op == "health":
+        return 0 if dep.health() else 1
+    elif op == "backup":
+        dep.backup(args.label)
+    elif op == "verify-backup":
+        print(json.dumps(dep.verify_backup(args.file), indent=2))
+    elif op == "restore":
+        dep.restore(args.backup, args.target_dir)
+    elif op == "restore-check":
+        dep.restore_check(args.target_dir)
+    elif op == "upgrade":
+        dep.upgrade(args.image)
+    elif op == "rollback":
+        dep.rollback()
+    elif op == "egress-guard":
+        if args.guard_op == "apply":
+            dep.egress_guard_apply()
+        from .common import Checks
+
+        checks = Checks()
+        dep.check_egress_guard(checks)
+        _print_checks(checks)
+        return 0 if not checks.failures else 3
+    elif op == "ingress":
+        return _ingress(dep, args.ingress_op)
+    elif op == "credentials":
+        return _credentials(dep, args)
+    return 0
+
+
+def _ingress(dep, which: str) -> int:  # noqa: ANN001
+    if which == "plan":
+        print("# Run only after Owner approval of private ingress exposure. Funnel stays disabled.")
+        for line in dep.ingress_plan():
+            print(line)
+        return 0
+    ok, findings = dep.ingress_check()
+    for finding in findings:
+        print(("PASS " if ok else "FAIL ") + finding)
+    return 0 if ok else 3
+
+
+def _credentials(dep, args: argparse.Namespace) -> int:  # noqa: ANN001
+    from .chronos import validate_registry_doc
+    from .common import load_json
+
+    if args.cred_op == "validate":
+        errors = validate_registry_doc(load_json(dep.registry, "credential registry"))
+        for error in errors:
+            print(f"FAIL {error}")
+        if not errors:
+            print("PASS registry schema valid")
+        return 0 if not errors else 3
+    if args.cred_op == "init":
+        dep.credentials_init(args.project)
+    elif args.cred_op == "add":
+        dep.credentials_add(
+            cred_id=args.id,
+            principal=args.principal,
+            project=args.project,
+            tools=[t for t in args.tools.split(",") if t],
+            expires_at=args.expires_at,
+            token_sha256=_read_hash_from_stdin(),
+        )
+    elif args.cred_op == "revoke":
+        dep.credentials_revoke(args.id)
+    elif args.cred_op == "remove":
+        dep.credentials_remove(args.id)
+    return 0
+
+
+def cmd_nexus(args: argparse.Namespace) -> int:
+    from .nexus import NexusDeployment, validate_token_doc
+
+    dep = NexusDeployment(args.config)
+    op = args.op
+    if op == "preflight":
+        checks = dep.preflight()
+        _print_checks(checks)
+        return 0 if not checks.failures else 3
+    if op == "admission-check":
+        return _admission_check(dep, args.action)
+    if op == "install-release":
+        dep.install_release()
+    elif op == "prepare":
+        dep.prepare()
+    elif op == "start":
+        dep.start()
+    elif op == "stop":
+        dep.stop()
+    elif op == "restart":
+        dep.restart()
+    elif op == "status":
+        print(json.dumps(dep.status(), indent=2))
+    elif op == "health":
+        return 0 if dep.health() else 1
+    elif op == "update-commit":
+        dep.update_commit(args.commit)
+    elif op == "upgrade":
+        dep.upgrade(args.release)
+    elif op == "rollback":
+        dep.rollback()
+    elif op == "backup":
+        dep.backup()
+    elif op == "restore":
+        dep.restore(args.archive, args.target_dir)
+    elif op == "ingress":
+        return _ingress(dep, args.ingress_op)
+    elif op == "render":
+        if args.what == "unit":
+            print(dep.render_unit(), end="")
+        elif args.what == "remote-config":
+            print(json.dumps(dep.render_remote_config(), indent=2))
+        elif args.what == "runtime-config":
+            print(json.dumps(dep.render_runtime_config(), indent=2))
+        else:
+            print(dep.render_journald(), end="")
+    elif op == "tokens":
+        if args.tok_op == "validate":
+            errors = validate_token_doc(dep._load_tokens(), dep.cfg["NX_WORKSPACE_ID"])  # noqa: SLF001
+            print("PASS token file valid" if not errors else "\n".join(f"FAIL {e}" for e in errors))
+            return 0 if not errors else 3
+        if args.tok_op == "add":
+            tools = [t for t in (args.tools or "").split(",") if t] or None
+            dep.tokens_add(args.id, _read_hash_from_stdin(), tools, args.not_after)
+        else:
+            dep.tokens_remove(args.id)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except EternalError as exc:
+        sys.stderr.write(f"eternalctl: {exc}\n")
+        return exc.exit_code
+    except KeyboardInterrupt:
+        return 130

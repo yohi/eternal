@@ -1,0 +1,90 @@
+# Eternal deployment definition for ChronosGraph remote MCP (context-store-remote).
+# Derived from the upstream reference docker/remote/compose.example.yml at
+# yohi/chronos-graph v3.3.1 (6f9ed86f2b157e8cfb86287934b458a36624f26f).
+#
+# Do not run this file directly. `bin/eternalctl chronos-graph start` supplies
+# every variable from the host-local configuration after preflight and
+# admission, verifies the exact image ID and refuses to start otherwise.
+# No secrets are referenced here: the credential registry (hashes only) is a
+# host directory mounted read-only.
+name: eternal-chronos-graph
+
+services:
+  chronos-remote:
+    # Locally built tag; eternalctl verifies that it resolves to the admitted image ID.
+    image: ${CHRONOS_IMAGE:?CHRONOS_IMAGE is set by eternalctl}
+    pull_policy: never
+    user: "10001:10001"
+    environment:
+      REMOTE_ALLOWED_HOSTS: ${CHRONOS_REMOTE_ALLOWED_HOSTS:?set by eternalctl}
+      REMOTE_ALLOWED_ORIGINS: ${CHRONOS_ALLOWED_ORIGINS:-}
+      REMOTE_MAX_CONCURRENT_REQUESTS: ${CHRONOS_MAX_CONCURRENT_REQUESTS:?set by eternalctl}
+      # Upstream defaults kept explicit: request timeout 30 s, shutdown budget 50 s.
+      REMOTE_REQUEST_TIMEOUT_SECONDS: "30"
+      REMOTE_SHUTDOWN_GRACE_SECONDS: "50"
+      LOG_LEVEL: INFO
+    ports:
+      # Loopback publish only. Private HTTPS ingress (Tailscale Serve) forwards here.
+      - "127.0.0.1:${CHRONOS_BIND_PORT:?set by eternalctl}:8765"
+    volumes:
+      - type: bind
+        source: ${CHRONOS_DATA_DIR:?set by eternalctl}
+        target: /data
+        bind:
+          create_host_path: false
+      # Directory mount (never the single registry file) so atomic rename rotation works.
+      - type: bind
+        source: ${CHRONOS_CREDENTIALS_DIR:?set by eternalctl}
+        target: /run/chronos/credentials
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=1g
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Embedded resolver upstream points at container loopback: no external DNS.
+    dns:
+      - 127.0.0.1
+    stop_signal: SIGTERM
+    # Must exceed REMOTE_SHUTDOWN_GRACE_SECONDS (50) so draining work is not SIGKILLed.
+    stop_grace_period: 60s
+    mem_limit: ${CHRONOS_MEM_LIMIT:?set by eternalctl}
+    memswap_limit: ${CHRONOS_MEM_LIMIT:?set by eternalctl}
+    cpus: ${CHRONOS_CPUS:?set by eternalctl}
+    pids_limit: ${CHRONOS_PIDS_LIMIT:?set by eternalctl}
+    # Not restarted on daemon/host restart: after reboot the operator must run
+    # `eternalctl chronos-graph start`, which re-checks the egress guard first.
+    restart: on-failure:3
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8765/readyz', timeout=4).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      start_period: 180s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: ${CHRONOS_LOG_MAX_SIZE:?set by eternalctl}
+        max-file: ${CHRONOS_LOG_MAX_FILE:?set by eternalctl}
+    networks:
+      - chronos
+
+networks:
+  chronos:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: ${CHRONOS_BRIDGE_NAME:?set by eternalctl}
+      # No NAT to external networks. The host egress guard drops new forwarded
+      # and host-bound connections from this bridge as the enforcing control.
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+    ipam:
+      config:
+        - subnet: ${CHRONOS_NETWORK_SUBNET:?set by eternalctl}

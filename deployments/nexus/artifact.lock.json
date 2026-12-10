@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "service": "nexus",
+  "status": "CANDIDATE_NOT_ADMITTED",
+  "source": {
+    "repository": "https://github.com/yohi/nexus.git",
+    "tag": "v3.0.0",
+    "commit": "fc695323a1ad2e5dfe547d9dfeb1bd17f5d8a535"
+  },
+  "build": {
+    "dockerfile": "deployments/nexus/build/Dockerfile",
+    "baseImage": "node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8",
+    "nodeVersion": "v24.24.0",
+    "lockfile": "package-lock.json",
+    "downloadDestinations": [
+      "github.com (source)",
+      "registry-1.docker.io and its CDN (pinned base image)",
+      "deb.debian.org (build toolchain packages)",
+      "registry.npmjs.org (package-lock.json dependencies and prebuilt native binaries)"
+    ]
+  },
+  "releaseAsset": {
+    "name": "yohi-nexus-3.0.0.tgz",
+    "sha256": "188e55f41f8c16323e6749d70a2269459d565e4a00206e4a2654b5d743b7082d",
+    "note": "Recorded for provenance cross-reference only. The tarball has no lockfile, so Eternal builds from the pinned commit with npm ci instead."
+  },
+  "runtime": {
+    "command": "serve-remote",
+    "bind": "127.0.0.1",
+    "route": "/w/<workspaceId>/mcp",
+    "contract": "https://github.com/yohi/nexus/blob/v3.0.0/docs/remote/eternal-integration-contract.md",
+    "tools": [
+      "semantic_search",
+      "grep_search",
+      "hybrid_search",
+      "get_context",
+      "get_file_outline",
+      "get_symbol_source",
+      "get_symbol_context",
+      "index_status"
+    ],
+    "remoteConfigKeys": [
+      "schemaVersion",
+      "workspace",
+      "runtimeConfigPath",
+      "storageRoot",
+      "listen",
+      "externalHost",
+      "allowedOrigins",
+      "tokenFile",
+      "limits",
+      "forbiddenPathProbes"
+    ]
+  },
+  "upstreamEvidence": {
+    "publication": "https://github.com/yohi/nexus/actions/runs/48481929932",
+    "openIssues": ["https://github.com/yohi/nexus/issues/392", "https://github.com/yohi/nexus/issues/391", "https://github.com/yohi/nexus/issues/393"]
+  }
+}
