@@ -1,6 +1,6 @@
 # Eternal Specification
 
-Status: hosting architecture contract; implementation and live verification are not yet established.
+Status: hosting architecture contract with offline-verified deployment definitions for ChronosGraph and Nexus (§5). No service is deployed; live verification is not established.
 
 ## 1. Scope
 
@@ -77,6 +77,7 @@ ChronosGraph remains the first deployment candidate. [ChronosGraph #386](https:/
 - Select a pinned source build or admitted immutable artifact under §3.2. Preserve upstream non-root UID/GID, read-only root, dedicated host-local SQLite volume with one writer, pinned offline local embedding model and private ingress. Mount the credential directory read-only rather than the registry file itself, so atomic replacement and next-request revocation work as specified. Keep health endpoints private and block runtime egress.
 - Use the upstream backup/restore and forward-only migration contract. Do not treat a save timeout as a confirmed failure or retry it blindly; cancellation and forced termination have documented limits. Review upstream SDK advisory mitigations, log-boundary limitations and resource needs for the admitted artifact and data scope.
 - Verify the exact artifact, environment, selected client configuration and TLS, credential lifecycle, persistence and recovery, security and billing eligibility under §3 before deployment. Synthetic-data pilot only unless a separate real-data admission decision is made. See [architecture](docs/architecture.md#first-pilot-chronosgraph) and [Eternal #2](https://github.com/yohi/eternal/issues/2).
+- Eternal implementation: [deployments/chronos-graph](deployments/chronos-graph/) (Docker Compose) and the [runbook](docs/operations/chronos-graph.md). Stage D remains NOT_RUN.
 
 ### 4.2 Nexus
 
@@ -86,7 +87,36 @@ Nexus remains independently usable in standalone and managed local modes. [Nexus
 - Preserve upstream process, source and storage constraints, including a dedicated non-root UID, read-only dedicated clone, private writable witness directory, external configuration and separate commit-bound storage. Use the upstream contract for exact settings, permissions, lifecycle, logs and recovery. LSP and shared embedding reuse are disabled in this pilot.
 - Before deployment, verify the exact immutable artifact, host/permissions, supported client headers, approved data and revision, private connectivity, cost eligibility and recovery/monitoring under §3. Track remaining upstream conditions through [Nexus #392](https://github.com/yohi/nexus/issues/392) and [Eternal #2](https://github.com/yohi/eternal/issues/2).
 - No automatic workspace discovery, Global Manager, cross-worktree fallback, shared mutable store or release-triggered rollout. The ChronosGraph-first candidate decision remains unchanged.
+- Eternal implementation: [deployments/nexus](deployments/nexus/) (systemd) and the [runbook](docs/operations/nexus.md), including the #392 pre-rollout mapping. Admission remains NOT_RUN.
 
-## 5. Acceptance boundary
+## 5. Deployment implementation
 
-The architecture contract is ready for Owner decision when hosting admission, responsibility boundaries, the first pilot and explicit blockers are documented and reconciled with the cost policy. The first deployment still requires eligible immutable upstream artifact, verified provider/host and billing terms, approved authorization and environment, and actual runtime evidence. No live deployment, cost enforcement, authorization or recovery is established by this contract alone.
+This section is normative for the operator tooling in `bin/eternalctl` and `deployments/`. Upstream contracts remain authoritative for product behaviour; where they conflict, the upstream contract wins and the Eternal definition must be corrected.
+
+### 5.1 Structure
+
+- One directory per service under `deployments/<service>/`: the deployment definition (Compose file or systemd unit template), an `artifact.lock.json` pinning the full source commit, base image digest and build inputs, a `service.env.example` and an `admission.template.json`. No secret, credential, state or real host value is committed.
+- Environment-specific values live in a host-local `KEY=VALUE` file outside Git (default `/etc/eternal/<service>.env`). Unknown keys, duplicates, shell expansion and invalid values fail. Nexus keys use the `NX_` prefix because upstream refuses any `NEXUS_*` variable.
+- `eternalctl` is stdlib-only Python. It is the single entry point for preflight, admission, lifecycle, backup/restore, upgrade/rollback, credential files, egress guard and ingress checks. It never calls cloud APIs, never changes Tailscale, DNS or ACLs and never deletes service data. Terraform is not used: no managed cloud resource exists.
+
+### 5.2 Admission and fail-closed rules
+
+- Every state-changing action evaluates the host-local admission record against [policies/cost-policy.yaml](policies/cost-policy.yaml) first (§3.2 fields in machine-checkable form). Missing or inconsistent evidence, unknown or variable billing, a policy-denied provider, an unlisted action or artifact, non-synthetic data, Funnel/public exposure or a policy that no longer parses to the enforced invariants denies the action. Fixed subscriptions require Owner approval and must fit the budget. Cloudflare Tunnel is denied for Nexus regardless of policy candidates.
+- Preflight runs before every start and refuses on any failure: host identity, ownership and modes, local filesystem type (ext4, xfs, btrfs, zfs), free capacity, credential/token file validity, runtime egress guard, clone and storage invariants and required host tools. Missing tools are failures, not skips.
+- Stopping, status, health and backup never require admission. Nothing restarts at boot without preflight; there is no automatic rollout, rollback, paid fallback or destructive recovery.
+
+### 5.3 ChronosGraph
+
+Docker Compose from the upstream Dockerfile and reference composition. The image is built locally from the pinned commit and admitted by image ID; start verifies the ID of the tag and of the running container. Runtime: UID/GID 10001, read-only root, tmpfs `/tmp`, no capabilities, `no-new-privileges`, `pull_policy: never`, loopback publish only, data bind mount (`10001:10001 0700`), credentials directory mounted read-only, 60 s stop grace, `on-failure:3`, memory/CPU/PID limits and json-file log rotation. Runtime egress is blocked by a dedicated bridge without masquerade plus `DOCKER-USER` and `INPUT` drop rules for new connections from that bridge, verified by preflight. Credential changes are atomic same-directory renames (`root:10001 0440`). Backups use the SQLite online backup API (upstream command when running) with a manifest; restore prepares an isolated directory only; rollback is permitted only when the stored migration set equals the previous artifact's.
+
+### 5.4 Nexus
+
+A hardened systemd unit runs the pinned release built with `npm ci` in an isolated build and installed root-owned and read-only with its own Node.js and a verified tree digest. The service user is dedicated, non-root, with a private HOME outside `/home` and `/root`. The clone is owned by another user, read-only to the service, clean, at the approved commit, without forbidden local Git keys, with a service-owned `0700` `.nexus` witness excluded from Git. Storage is `<workspace>-<release12>-<commit12>`, so any commit or release change uses a fresh storage root and rollback reuses the matching bound root; storage is never deleted. The unit sets only `HOME`, `PATH=/usr/bin:/bin` and `LANCEDB_LOG=off`; it uses `ProtectSystem=strict` with writable storage, witness and HOME only, `IPAddressDeny=any`/`IPAddressAllow=localhost`, no capabilities, resource limits and a journald namespace with bounded retention. Exit status 75 (lost writer lease) is never restarted automatically.
+
+### 5.5 Ingress
+
+Both services listen on loopback. Private HTTPS uses Tailscale Serve to the loopback port (Nexus on 443 because `externalHost` accepts only the bare host or port 443; ChronosGraph on 8443 with exact Host allow-list entries). Eternal prints the Serve command for the Owner and verifies the mapping and disabled Funnel read-only; an unavailable Tailscale CLI is UNKNOWN, never success.
+
+## 6. Acceptance boundary
+
+The architecture contract is ready for Owner decision when hosting admission, responsibility boundaries, the first pilot and explicit blockers are documented and reconciled with the cost policy. The deployment definitions in §5 are ready for an Owner pilot decision when their offline verification is recorded in [docs/verification.md](docs/verification.md). The first deployment still requires an eligible built artifact, verified host and billing terms, approved authorization and environment, and actual runtime evidence. No live deployment, cost enforcement, authorization or recovery is established by this contract or by offline tests alone.

@@ -1,0 +1,114 @@
+# ChronosGraph Operations
+
+Runbook for the ChronosGraph remote MCP deployment defined in [deployments/chronos-graph](../../deployments/chronos-graph/). The product contract is upstream: [remote MCP v3.3.1](https://github.com/yohi/chronos-graph/blob/v3.3.1/docs/remote-mcp.md). Shared workflow: [operations](../operations.md).
+
+> [!IMPORTANT]
+> Synthetic data only. Each numbered stage below needs its own Owner authorization; stop after any failure.
+
+## Deployment shape
+
+| Item | Value |
+| --- | --- |
+| Artifact | Local build of `yohi/chronos-graph` `6f9ed86f2b157e8cfb86287934b458a36624f26f` (v3.3.1) with the upstream `docker/remote/Dockerfile`, pinned base digest, `uv.lock` and model revision `18b60fb8c2b9df296fb4212bb7d23ef94e579cd3` ([artifact lock](../../deployments/chronos-graph/artifact.lock.json)). Admitted by image ID |
+| Runtime | Docker Compose ([compose.yaml](../../deployments/chronos-graph/compose.yaml)), `context-store-remote`, UID/GID 10001, read-only root, tmpfs `/tmp`, all capabilities dropped, `no-new-privileges` |
+| State | Bind mount of `CHRONOS_DATA_DIR` (`10001:10001 0700`, local filesystem) as `/data`; one writer |
+| Credentials | `CHRONOS_CREDENTIALS_DIR` (`root:10001 0750`) mounted read-only as a directory; `registry.json` `root:10001 0440`, hashes only |
+| Network | `127.0.0.1:${CHRONOS_BIND_PORT}` publish; dedicated bridge without masquerade plus host egress guard; Tailscale Serve HTTPS (default port 8443) after approval |
+| Limits | Memory 6 GiB, 4 CPUs, 512 PIDs, 8 concurrent requests (defaults; externalized) |
+| Health | `/healthz`, `/readyz` on loopback; container healthcheck on `/readyz` |
+
+## 1. Host preparation (Owner, root)
+
+```bash
+install -d -m 0700 -o root -g root /var/lib/eternal/chronos-graph /var/lib/eternal/chronos-graph/backups
+install -d -m 0700 -o 10001 -g 10001 /var/lib/eternal/chronos-graph/data
+install -d -m 0755 -o root -g root /etc/eternal
+install -m 0600 -o root -g root deployments/chronos-graph/service.env.example /etc/eternal/chronos-graph.env
+install -m 0600 -o root -g root deployments/chronos-graph/admission.template.json /etc/eternal/chronos-graph.admission.json
+```
+
+Edit both files: set `ETERNAL_HOST_ID` to `hostname`, keep paths on a local filesystem, record billing evidence and the Owner decision. Check capacity with `bin/eternalctl chronos-graph preflight --build` (25 GiB free in the Docker root by default; the upstream image measured 10.4 GB expanded).
+
+## 2. Build the pinned artifact (needs `build` admission and approved download destinations)
+
+```bash
+bin/eternalctl chronos-graph build
+```
+
+The command fetches exactly the pinned commit, refuses a Dockerfile whose base digest or runtime contract changed, builds with `MODEL_REVISION`, labels the image, records its image ID and schema migration set in `state.json` and prints the image ID. Add that ID to `artifact.approvedImageIds` after review. No registry is used.
+
+## 3. Credentials (needs `credentials` admission)
+
+Generate each token in a network-less container from the built image. The token is printed once; give it to the client through a secret store and pass only its hash to Eternal:
+
+```bash
+docker run --rm --network none --entrypoint context-store-remote eternal/chronos-graph:6f9ed86f2b15 credential-generate
+bin/eternalctl chronos-graph credentials init --project eternal-synthetic
+bin/eternalctl chronos-graph credentials add --id client-a --principal opencode-a \
+  --project eternal-synthetic --expires-at 2027-03-31T00:00:00+00:00   # reads the SHA-256 from stdin
+```
+
+Every change writes a temporary file in the same directory, fsyncs, sets `root:10001 0440` and renames it over `registry.json`; the running service applies revocation on the next request. Use `credentials revoke --id` for immediate denial and `credentials remove --id` for cleanup. An invalid registry makes every request fail with 401 and readiness 503 (upstream behaviour).
+
+## 4. Start (needs `start` admission)
+
+```bash
+bin/eternalctl chronos-graph egress-guard apply     # root; re-run after every reboot
+bin/eternalctl chronos-graph preflight
+bin/eternalctl chronos-graph start --image sha256:<admitted-image-id>
+bin/eternalctl chronos-graph status
+```
+
+`start` verifies that the local tag resolves to the admitted image ID, runs `docker compose up --no-build --pull never`, confirms the running container uses that image (otherwise it stops it) and waits for `/readyz`.
+
+## 5. Private ingress (needs `ingress` admission)
+
+```bash
+bin/eternalctl chronos-graph ingress plan    # prints: tailscale serve --bg --https=8443 http://127.0.0.1:8765
+# Owner runs the printed command, then sets CHRONOS_INGRESS_HOSTS=<node>.<tailnet>.ts.net:8443 and restarts.
+bin/eternalctl chronos-graph ingress check
+```
+
+Clients use `https://<node>.<tailnet>.ts.net:8443/mcp` with TLS verification and `Authorization: Bearer` from their environment. For OpenCode 2.4.2 use the upstream `mcp.servers` form with `oauth: false` and `protocol: "legacy"`. Client configuration belongs to dotfiles-ai and is not changed here.
+
+## Backup and restore
+
+```bash
+bin/eternalctl chronos-graph backup --label daily
+bin/eternalctl chronos-graph verify-backup /var/lib/eternal/chronos-graph/backups/<file>.db
+```
+
+While running, the upstream `context-store-remote backup` command uses the SQLite online backup API inside the container. When stopped, Eternal uses the same API offline. Each backup is `root 0600` with a manifest (SHA-256, size, applied migrations, source image). An integrity check runs on the copy.
+
+Restore never touches the live directory:
+
+```bash
+bin/eternalctl chronos-graph restore --backup <file>.db --target-dir /var/lib/eternal/chronos-graph/restore-<date>
+bin/eternalctl chronos-graph restore-check --target-dir /var/lib/eternal/chronos-graph/restore-<date>
+```
+
+`restore` refuses a non-empty target, a target inside the live or backup directory, a checksum mismatch and a backup whose schema is newer than the current artifact. It sets `10001:10001`, `0600`/`0700`. `restore-check` starts the current image with `--network none` on the restored copy and waits for a healthy state. Verify a synthetic memory with `memory_search`, then switch `CHRONOS_DATA_DIR` and `start` only as an explicit Owner action. The previous directory is retained.
+
+## Upgrade and rollback
+
+```bash
+bin/eternalctl chronos-graph upgrade --image sha256:<new-admitted-id>
+bin/eternalctl chronos-graph rollback
+```
+
+`upgrade` takes a pre-upgrade backup, stops, starts the new image and waits for readiness. `rollback` takes a fresh backup and compares its applied migrations with the previous artifact. Migrations are forward-only: if they differ, rollback is refused and the pre-upgrade backup must be restored together with the previous artifact.
+
+## Failure handling
+
+| Symptom | Meaning | Action |
+| --- | --- | --- |
+| `preflight` egress guard FAIL | Rules missing (for example after reboot) | `egress-guard apply`, then `start` |
+| `/readyz` 503 | Registry invalid, storage unavailable or still initializing | Check `credentials validate`, data directory permissions, container logs |
+| Tool `timeout` on `memory_save` | Outcome unknown; work continues | Do not retry blindly; search first |
+| Tool `busy` | Concurrency limit reached | Client backoff |
+| Exit code 2 at start | Upstream startup check failed (message names the check) | Fix configuration; do not weaken checks |
+| Container OOM or SIGKILL | A memory may lack graph edges or vectors | Investigate; keep `stop_grace_period` above the upstream budget |
+
+## Accepted upstream limitations
+
+Single project per credential and no OAuth; `memory_save` responses include the embedding; the image is large because `uv.lock` resolves CUDA-enabled torch; library loggers created after startup may bypass the log boundary until restart; the reviewed `mcp==1.29.0` advisory mitigations apply to this artifact only. Re-review all of them before admitting real data.
