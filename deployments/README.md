@@ -1,5 +1,10 @@
 # Deployments
 
-Reserved for service-specific deployment configuration. No service is currently configured or deployed.
+Service-specific deployment definitions. Each directory pins an upstream artifact and contains only non-secret definitions and examples; host values, credentials, admission records and state stay on the target host.
 
-A future deployment must identify its upstream artifact, environment, secret references, persistence and recovery approach, access controls, and billing eligibility. See [SPEC.md](../SPEC.md). ChronosGraph is the initial candidate.
+| Directory | Contents | Status |
+| --- | --- | --- |
+| [chronos-graph/](chronos-graph/) | `compose.yaml`, `artifact.lock.json`, `service.env.example`, `admission.template.json`, `registry.example.json` (dummy hash) | Offline-verified; not deployed |
+| [nexus/](nexus/) | `eternal-nexus.service.in`, `build/Dockerfile`, `artifact.lock.json`, `service.env.example`, `admission.template.json` | Offline-verified; not deployed |
+
+Operate them only through `bin/eternalctl`, which applies admission and preflight first. See [operations](../docs/operations.md) and [SPEC §5](../SPEC.md#5-deployment-implementation).
