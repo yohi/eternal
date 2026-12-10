@@ -80,6 +80,7 @@ services:
 networks:
   chronos:
     driver: bridge
+    enable_ipv6: false
     driver_opts:
       com.docker.network.bridge.name: ${CHRONOS_BRIDGE_NAME:?set by eternalctl}
       # No NAT to external networks. The host egress guard drops new forwarded

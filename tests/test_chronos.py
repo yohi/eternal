@@ -27,7 +27,7 @@ from helpers import (
 
 from eternal import ops
 from eternal.chronos import ChronosDeployment, Host, _is_guard_rule, validate_registry_doc
-from eternal.common import AdmissionError, EternalError, PreflightError, Result
+from eternal.common import AdmissionError, Checks, EternalError, PreflightError, Result
 
 GUARD = {
     "DOCKER-USER": "-A DOCKER-USER -i br-eternal-cg -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP",
@@ -64,6 +64,10 @@ class ChronosFixture(TempDirTestCase):
             },
         )
         self.runner = FakeRunner()
+        self.runner.on(
+            ("iptables", "-S", "FORWARD"),
+            Result(0, "-P FORWARD ACCEPT\n-A FORWARD -j DOCKER-USER\n-A FORWARD -j DOCKER-FORWARD\n"),
+        )
         self.runner.on(("iptables", "-S", "DOCKER-USER"), Result(0, "-N DOCKER-USER\n" + GUARD["DOCKER-USER"] + "\n"))
         self.runner.on(("iptables", "-S", "INPUT"), Result(0, "-P INPUT ACCEPT\n" + GUARD["INPUT"] + "\n"))
         self.runner.on(("docker", "info"), Result(0, "/var/lib/docker\n"))
@@ -174,7 +178,7 @@ class PreflightTests(ChronosFixture):
 
     def test_egress_guard_missing(self) -> None:
         self.runner.on(("iptables", "-S", "INPUT"), Result(0, "-P INPUT ACCEPT\n"))
-        self.assertFails("egress guard rule missing in INPUT")
+        self.assertFails("egress guard is missing")
         self.runner.available.discard("iptables")
         self.assertFails("iptables not found")
 
@@ -405,6 +409,24 @@ class BackupRestoreTests(ChronosFixture):
         self.assertEqual(conn.execute("SELECT content FROM memories").fetchone()[0], "synthetic-marker")
         conn.close()
 
+    def test_restore_check_runs_approved_image_id_not_mutable_tag(self) -> None:
+        dep = self.dep()
+        self.record_artifacts(dep, self.SCHEMA)
+        data = dep.state.load()
+        data["current"] = IMAGE_A
+        dep.state.save(data)
+        target = self.tmp / "restore-check-target"
+        target.mkdir(mode=0o700)
+        self.runner.on(("docker", "inspect", "--format", "{{.State.Health.Status}}"), Result(0, "healthy\n"))
+
+        dep.restore_check(target)
+
+        run = self.runner.find("docker", "run")[-1]
+        self.assertEqual(run[-1], IMAGE_A)
+        self.assertIn("--network", run)
+        self.assertEqual(run[run.index("--network") + 1], "none")
+        self.assertNotIn("eternal/chronos-graph:aaaaaaaaaaaa", run)
+
     def test_restore_refuses_newer_schema(self) -> None:
         self.make_db(self.data / "memories.db", [*self.SCHEMA, "0009_future.sql"])
         self.script_docker({}, IMAGE_A)
@@ -465,6 +487,32 @@ class UpgradeRollbackTests(ChronosFixture):
 
 
 class GuardAndIngressTests(ChronosFixture):
+    def configure_firewall(self, rules: dict[str, list[str]]) -> None:
+        def iptables(argv: list[str]) -> Result:
+            operation, chain = argv[1], argv[2]
+            if operation == "-S":
+                if chain not in rules:
+                    return Result(1, "")
+                return Result(0, "\n".join(rules[chain]) + "\n")
+            if operation == "-D":
+                rule = f"-A {chain} {' '.join(argv[3:])}"
+                rules[chain].remove(rule)
+                return Result(0)
+            if operation == "-I":
+                position = int(argv[3]) - 1
+                rules[chain].insert(position, f"-A {chain} {' '.join(argv[4:])}")
+                return Result(0)
+            return Result(1, "")
+
+        self.runner.on(("iptables",), iptables)
+
+    def valid_firewall_rules(self) -> dict[str, list[str]]:
+        return {
+            "DOCKER-USER": [GUARD["DOCKER-USER"], "-A DOCKER-USER -j RETURN"],
+            "INPUT": [GUARD["INPUT"]],
+            "FORWARD": ["-A FORWARD -j DOCKER-USER", "-A FORWARD -j DOCKER-FORWARD"],
+        }
+
     def test_guard_rule_parser(self) -> None:
         self.assertTrue(_is_guard_rule(GUARD["DOCKER-USER"], "DOCKER-USER", "br-eternal-cg"))
         self.assertFalse(_is_guard_rule(GUARD["DOCKER-USER"].replace(" !", ""), "DOCKER-USER", "br-eternal-cg"))
@@ -472,10 +520,64 @@ class GuardAndIngressTests(ChronosFixture):
         self.assertFalse(_is_guard_rule(GUARD["DOCKER-USER"], "DOCKER-USER", "br-other"))
 
     def test_guard_apply_inserts_missing_rules(self) -> None:
-        self.runner.on(("iptables", "-C"), Result(1, ""))
+        rules = {"DOCKER-USER": [], "INPUT": [], "FORWARD": ["-A FORWARD -j DOCKER-USER"]}
+        self.configure_firewall(rules)
         self.dep().egress_guard_apply()
         inserts = self.runner.find("iptables", "-I")
         self.assertEqual({a[2] for a in inserts}, {"DOCKER-USER", "INPUT"})
+
+    def test_guard_check_accepts_effective_order(self) -> None:
+        self.configure_firewall(self.valid_firewall_rules())
+        checks = Checks()
+        self.dep().check_egress_guard(checks)
+        self.assertEqual(checks.failures, [])
+
+    def test_guard_check_rejects_preempting_or_unknown_rules(self) -> None:
+        cases = {
+            "accept before drop": {
+                **self.valid_firewall_rules(),
+                "INPUT": ["-A INPUT -j ACCEPT", GUARD["INPUT"]],
+            },
+            "return before drop": {
+                **self.valid_firewall_rules(),
+                "DOCKER-USER": ["-A DOCKER-USER -j RETURN", GUARD["DOCKER-USER"]],
+            },
+            "forward bypass": {
+                **self.valid_firewall_rules(),
+                "FORWARD": ["-A FORWARD -j DOCKER-FORWARD", "-A FORWARD -j DOCKER-USER"],
+            },
+            "unknown forward chain": {
+                "DOCKER-USER": [GUARD["DOCKER-USER"]],
+                "INPUT": [GUARD["INPUT"]],
+            },
+            "other bridge": {
+                **self.valid_firewall_rules(),
+                "INPUT": [GUARD["INPUT"].replace("br-eternal-cg", "br-other")],
+            },
+        }
+        for label, rules in cases.items():
+            with self.subTest(label=label):
+                self.configure_firewall(rules)
+                checks = Checks()
+                self.dep().check_egress_guard(checks)
+                self.assertTrue(checks.failures)
+
+    def test_guard_apply_moves_managed_rules_first_and_is_idempotent(self) -> None:
+        rules = self.valid_firewall_rules()
+        rules["DOCKER-USER"].insert(0, "-A DOCKER-USER -j RETURN")
+        rules["INPUT"].insert(0, "-A INPUT -j ACCEPT")
+        self.configure_firewall(rules)
+        self.dep().egress_guard_apply()
+        self.assertEqual(rules["DOCKER-USER"][0], GUARD["DOCKER-USER"])
+        self.assertEqual(rules["INPUT"][0], GUARD["INPUT"])
+        self.assertIn("-A DOCKER-USER -j RETURN", rules["DOCKER-USER"])
+        self.assertIn("-A INPUT -j ACCEPT", rules["INPUT"])
+        inserts = len(self.runner.find("iptables", "-I"))
+        deletes = len(self.runner.find("iptables", "-D"))
+
+        self.dep().egress_guard_apply()
+        self.assertEqual(len(self.runner.find("iptables", "-I")), inserts)
+        self.assertEqual(len(self.runner.find("iptables", "-D")), deletes)
 
     def test_ingress_check(self) -> None:
         dep = self.dep()

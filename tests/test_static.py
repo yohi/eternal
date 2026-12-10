@@ -96,6 +96,8 @@ class ComposeContractTests(unittest.TestCase):
         self.assertEqual(net["driver_opts"]["com.docker.network.bridge.enable_ip_masquerade"], "false")
         self.assertEqual(net["driver_opts"]["com.docker.network.bridge.name"], "br-eternal-cg")
         self.assertNotIn("network_mode", self.svc)
+        compose = (REPO / "deployments/chronos-graph/compose.yaml").read_text()
+        self.assertIn("enable_ipv6: false", compose)
 
     def test_lifecycle_limits_and_logs(self) -> None:
         svc = self.svc

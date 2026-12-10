@@ -28,7 +28,7 @@ from helpers import (
 )
 
 from eternal import ops
-from eternal.common import AdmissionError, Checks, EternalError, PreflightError, Result
+from eternal.common import AdmissionError, Checks, EternalError, PreflightError, Result, Runner
 from eternal.nexus import Host, NexusDeployment, tree_digest, validate_token_doc
 
 RELEASE = "fc695323a1ad2e5dfe547d9dfeb1bd17f5d8a535"
@@ -65,7 +65,7 @@ class NexusFixture(TempDirTestCase):
                 "NX_SERVICE_USER": "eternal-nexus",
                 "NX_CLONE_OWNER": "root",
                 "NX_WORKSPACE_ID": WORKSPACE,
-                "NX_REPOSITORY_URL": "https://example.invalid/fixture.git",
+                "NX_REPOSITORY_URL": "https://github.com/yohi/nexus.git",
                 "NX_APPROVED_COMMIT": COMMIT,
                 "NX_RELEASE": RELEASE,
                 "NX_EXTERNAL_HOST": "nx-host.example.ts.net",
@@ -487,6 +487,30 @@ class PreflightTests(NexusFixture):
         self.assertTrue(any("tree digest mismatch" in f for f in checks.failures))
 
 
+class OllamaValidationTests(NexusFixture):
+    def check_model_listing(self, body: str) -> list[str]:
+        self.probe.responses["/api/tags"] = ops.Probe(200, body)
+        checks = Checks()
+        self.dep()._check_ollama(checks)  # noqa: SLF001
+        return checks.failures
+
+    def test_model_listing_requires_valid_json_not_body_substring(self) -> None:
+        failures = self.check_model_listing("not-json: nomic-embed-text")
+        self.assertTrue(any("does not list" in failure for failure in failures))
+
+    def test_model_listing_requires_exact_name(self) -> None:
+        body = json.dumps({"models": [{"name": "nomic-embed-text:latest-malicious"}]})
+        failures = self.check_model_listing(body)
+        self.assertTrue(any("does not list" in failure for failure in failures))
+
+    def test_model_listing_reads_complete_bounded_response(self) -> None:
+        models = [{"name": f"unused-model-{index}"} for index in range(80)]
+        models.append({"name": "nomic-embed-text:latest"})
+        body = json.dumps({"models": models})
+        self.assertGreater(len(body), 512)
+        self.assertEqual(self.check_model_listing(body), [])
+
+
 @unittest.skipUnless(HAS_GIT, "git not available")
 class CloneTests(NexusFixture):
     def make_clone(self) -> str:
@@ -497,6 +521,10 @@ class CloneTests(NexusFixture):
         subprocess.run(["git", "-C", str(clone), "add", "."], check=True, env=env)
         subprocess.run(
             ["git", "-C", str(clone), "-c", "user.name=f", "-c", "user.email=f@example.invalid", "commit", "-qm", "init"],
+            check=True, env=env,
+        )
+        subprocess.run(
+            ["git", "-C", str(clone), "remote", "add", "origin", "https://github.com/yohi/nexus.git"],
             check=True, env=env,
         )
         head = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"], capture_output=True, text=True, check=True, env=env)
@@ -532,14 +560,39 @@ class CloneTests(NexusFixture):
         subprocess.run(["git", "-C", str(self.base / "clone"), "config", "core.hooksPath", "/tmp/hooks"], check=True)
         self.assertTrue(any("forbidden keys" in f for f in self.clone_failures(head)))
 
+    def test_git_operations_ignore_global_url_rewrites(self) -> None:
+        self.make_clone()
+        global_config = self.tmp / "global.gitconfig"
+        subprocess.run(
+            [
+                "git", "config", "--file", str(global_config), "--add",
+                "url.https://attacker.invalid/.insteadOf", "https://github.com/",
+            ],
+            check=True,
+        )
+        dep = NexusDeployment(self.config, Host(**{**self.host.__dict__, "runner": Runner()}))
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_config)}):
+            dep._assert_repository_origin()  # noqa: SLF001
+
+    def test_origin_rewrite_in_local_clone_is_refused(self) -> None:
+        self.make_clone()
+        clone = self.base / "clone"
+        subprocess.run(
+            ["git", "-C", str(clone), "config", "url.https://attacker.invalid/.insteadOf", "https://github.com/"],
+            check=True,
+        )
+        head = subprocess.run(
+            ["git", "-C", str(clone), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        failures = self.clone_failures(head)
+        self.assertTrue(any("forbidden keys" in failure for failure in failures))
+
 
 class AdmissionTests(NexusFixture):
     def test_cloudflare_tunnel_forbidden_for_nexus(self) -> None:
         doc = json.loads(self.admission_path.read_text())
-        doc["dependencies"].append(
-            {"name": "tunnel", "provider": "cloudflare.tunnel", "billing": "no_charge", "monthlyUsd": 0,
-             "variableCharges": False, "evidence": "free plan"}
-        )
+        dependency = next(dep for dep in doc["dependencies"] if dep["id"] == "host_compute")
+        dependency["provider"] = "cloudflare.tunnel"
         write_json(self.admission_path, doc)
         with self.assertRaises(AdmissionError) as ctx:
             self.dep().start()
@@ -553,8 +606,97 @@ class AdmissionTests(NexusFixture):
             self.dep().start()
         self.assertEqual(self.runner.find("systemctl"), [])
 
+    def test_prepare_requires_approved_git_destination_before_clone(self) -> None:
+        doc = json.loads(self.admission_path.read_text())
+        doc["network"]["egressApproved"] = False
+        write_json(self.admission_path, doc)
+        with self.assertRaises(AdmissionError):
+            self.dep().prepare()
+        self.assertEqual(self.runner.find("git", "clone"), [])
+
+    def test_prepare_rejects_unapproved_git_destination(self) -> None:
+        doc = json.loads(self.admission_path.read_text())
+        doc["network"]["approvedRepositories"] = ["https://attacker.invalid/nexus.git"]
+        write_json(self.admission_path, doc)
+        with self.assertRaises(AdmissionError):
+            self.dep().prepare()
+        self.assertEqual(self.runner.find("git", "clone"), [])
+
 
 class LifecycleTests(NexusFixture):
+    def stop_status(self, stop: Result, active: Result, main_pid: Result | None = None) -> None:
+        self.runner.on(("systemctl", "stop"), stop)
+        self.runner.on(("systemctl", "is-active"), active)
+        self.runner.on(("systemctl", "show"), main_pid or Result(0, "0\n"))
+
+    def test_stop_failure_prevents_all_update_lifecycle_mutations(self) -> None:
+        operations = (
+            ("update-commit", lambda dep: dep.update_commit(COMMIT)),
+            ("restart", lambda dep: dep.restart()),
+            ("upgrade", lambda dep: dep.upgrade(RELEASE)),
+            ("rollback", lambda dep: dep.rollback()),
+        )
+        for name, operation in operations:
+            with self.subTest(operation=name):
+                dep = self.dep()
+                dep._admit = mock.Mock()  # noqa: SLF001
+                dep._start_locked = mock.Mock()  # noqa: SLF001
+                dep._finalize_clone = mock.Mock()  # noqa: SLF001
+                dep._assert_repository_origin = mock.Mock()  # noqa: SLF001
+                dep.state_dir.mkdir(exist_ok=True)
+                if name == "rollback":
+                    data = dep.state.load()
+                    data["previous"] = {"release": RELEASE, "commit": COMMIT}
+                    dep.state.save(data)
+                self.stop_status(Result(1, "", "stop failed"), Result(0, "active\n"))
+                with self.assertRaises(EternalError):
+                    operation(dep)
+                self.assertEqual(self.runner.find("git"), [])
+                dep._start_locked.assert_not_called()  # noqa: SLF001
+
+    def test_update_commit_verifies_origin_before_stopping_service(self) -> None:
+        dep = self.dep()
+        dep._admit = mock.Mock()  # noqa: SLF001
+        dep._assert_repository_origin = mock.Mock(side_effect=EternalError("origin mismatch"))  # noqa: SLF001
+        with self.assertRaisesRegex(EternalError, "origin mismatch"):
+            dep.update_commit(COMMIT)
+        self.assertEqual(self.runner.find("systemctl", "stop"), [])
+
+    def test_restart_refuses_unknown_or_still_active_service(self) -> None:
+        for status, code in (("unknown", 4), ("active", 0), ("failed", 3)):
+            with self.subTest(status=status):
+                dep = self.dep()
+                dep._admit = mock.Mock()  # noqa: SLF001
+                dep._start_locked = mock.Mock()  # noqa: SLF001
+                self.stop_status(Result(0), Result(code, f"{status}\n"))
+                with self.assertRaises(EternalError):
+                    dep.restart()
+                dep._start_locked.assert_not_called()  # noqa: SLF001
+
+    def test_restart_proceeds_after_verified_inactive_state(self) -> None:
+        dep = self.dep()
+        dep._admit = mock.Mock()  # noqa: SLF001
+        dep._start_locked = mock.Mock()  # noqa: SLF001
+        self.stop_status(Result(0), Result(3, "inactive\n"), Result(0, "0\n"))
+        dep.restart()
+        dep._start_locked.assert_called_once()  # noqa: SLF001
+
+    def test_start_and_prepare_refuse_to_change_active_service_configuration(self) -> None:
+        for operation in ("start", "prepare"):
+            with self.subTest(operation=operation):
+                dep = self.dep()
+                dep.host.unit_path.write_text("[Service]\n")
+                dep._admit = mock.Mock()  # noqa: SLF001
+                dep._start_locked = mock.Mock()  # noqa: SLF001
+                self.runner.on(("systemctl", "is-active"), Result(0, "active\n"))
+                dep._finalize_clone = mock.Mock()  # noqa: SLF001
+                dep._write_configs = mock.Mock()  # noqa: SLF001
+                with mock.patch("eternal.nexus.ensure_dir"):
+                    with self.assertRaises(EternalError):
+                        getattr(dep, operation)()
+                dep._start_locked.assert_not_called()  # noqa: SLF001
+                self.assertEqual(self.runner.find("git"), [])
+
     def test_wait_ready_stops_on_latched_mismatch(self) -> None:
         self.probe.responses["/ready"] = ops.Probe(503, '{"status":"not_ready","reason":"SOURCE_CHANGED"}')
         with self.assertRaises(EternalError) as ctx:

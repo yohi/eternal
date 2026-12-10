@@ -16,6 +16,10 @@
   "build": {
     "egressApproved": false
   },
+  "network": {
+    "egressApproved": false,
+    "approvedRepositories": []
+  },
   "exposure": {
     "mode": "tailscale-serve",
     "approved": false,
@@ -24,6 +28,7 @@
   },
   "dependencies": [
     {
+      "id": "host_compute",
       "name": "operator-owned host (compute, storage, power)",
       "provider": "compute.self_hosted",
       "billing": "existing_fixed",
@@ -32,6 +37,7 @@
       "evidence": ""
     },
     {
+      "id": "private_ingress",
       "name": "tailscale (private ingress)",
       "billing": "unknown",
       "monthlyUsd": 0,
@@ -39,6 +45,7 @@
       "evidence": ""
     },
     {
+      "id": "chronos_build_downloads",
       "name": "build-time downloads (GitHub, Docker Hub, PyPI, Hugging Face)",
       "billing": "unknown",
       "monthlyUsd": 0,

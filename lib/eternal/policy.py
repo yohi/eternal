@@ -8,6 +8,7 @@ missing approval denies the action.
 
 from __future__ import annotations
 
+import math
 import re
 import socket
 from collections.abc import Iterable, Mapping
@@ -39,7 +40,20 @@ REQUIRED_POLICY = {
 ACCEPTED_BILLING = frozenset({"no_charge", "existing_fixed", "fixed_subscription"})
 
 # Actions that change live state. Each must be explicitly listed by the Owner.
-MUTATING_ACTIONS = frozenset({"build", "install", "start", "restart", "upgrade", "rollback", "restore", "credentials", "ingress"})
+MUTATING_ACTIONS = frozenset(
+    {"build", "install", "prepare", "update_commit", "start", "restart", "upgrade", "rollback", "restore", "credentials", "ingress"}
+)
+
+DEPENDENCY_IDS = frozenset(
+    {
+        "host_compute",
+        "private_ingress",
+        "ollama_local",
+        "chronos_build_downloads",
+        "nexus_build_downloads",
+        "nexus_repository",
+    }
+)
 
 _SCALAR_INT = re.compile(r"^-?\d+$")
 _SCALAR_FLOAT = re.compile(r"^-?\d+\.\d+$")
@@ -106,8 +120,8 @@ def load_policy(path: Path = POLICY_PATH) -> dict[str, Any]:
     for key, expected in REQUIRED_POLICY.items():
         if policy.get(key) != expected:
             raise AdmissionError(f"cost policy {key} does not match the enforced invariant; admission denied")
-    budget = policy.get("fixed_monthly_budget_usd")
-    if not isinstance(budget, (int, float)) or isinstance(budget, bool) or budget < 0:
+    budget = _finite_nonnegative(policy.get("fixed_monthly_budget_usd"))
+    if budget is None:
         raise AdmissionError("cost policy fixed_monthly_budget_usd is invalid; admission denied")
     if not isinstance(policy.get("provider_candidates"), dict):
         raise AdmissionError("cost policy provider_candidates is missing; admission denied")
@@ -135,6 +149,8 @@ class AdmissionContext:
     release: str | None = None  # Nexus release (full source commit)
     workspace_commit: str | None = None  # Nexus approved workspace commit
     forbidden_providers: frozenset[str] = frozenset()
+    network_required: bool = False
+    network_repository: str | None = None
 
 
 def evaluate_admission(
@@ -191,7 +207,32 @@ def evaluate_admission(
     if ctx.action == "ingress" and exposure.get("approved") is not True:
         failures.append("private ingress exposure is not approved")
 
-    failures.extend(_evaluate_dependencies(admission.get("dependencies"), policy, ctx.forbidden_providers))
+    if ctx.network_required:
+        network = admission.get("network") if isinstance(admission.get("network"), dict) else {}
+        repositories = network.get("approvedRepositories")
+        if network.get("egressApproved") is not True:
+            failures.append("external Git communication is not Owner-approved")
+        if (
+            not isinstance(repositories, list)
+            or any(not isinstance(repository, str) or not repository for repository in repositories)
+            or len(repositories) != len(set(repositories))
+        ):
+            failures.append("approved Git repositories are missing, malformed, or duplicated")
+        elif ctx.network_repository is None or ctx.network_repository not in repositories:
+            failures.append("Git repository does not match the approved network destination")
+    required = _required_dependency_ids(ctx)
+    dependencies = admission.get("dependencies")
+    failures.extend(_evaluate_dependencies(dependencies, policy, ctx.forbidden_providers, required))
+    if ctx.network_required:
+        repository_dependency = next(
+            (
+                dep for dep in (dependencies if isinstance(dependencies, list) else [])
+                if isinstance(dep, dict) and dep.get("id") == "nexus_repository"
+            ),
+            None,
+        )
+        if not isinstance(repository_dependency, dict) or repository_dependency.get("repository") != ctx.network_repository:
+            failures.append("Nexus repository cost evidence does not match the approved network destination")
     return failures
 
 
@@ -199,25 +240,77 @@ def _str_list(value: Any) -> list[str]:
     return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
 
 
-def _evaluate_dependencies(dependencies: Any, policy: Mapping[str, Any], forbidden: Iterable[str]) -> list[str]:
-    if not isinstance(dependencies, list) or not dependencies:
-        return ["no dependency billing evidence is recorded"]
+def _required_dependency_ids(ctx: AdmissionContext) -> frozenset[str]:
+    required = {"host_compute"}
+    if ctx.action == "ingress":
+        required.add("private_ingress")
+    if ctx.action == "build":
+        build_dependency = {
+            "chronos-graph": "chronos_build_downloads",
+            "nexus": "nexus_build_downloads",
+        }.get(ctx.service)
+        if build_dependency is not None:
+            required.add(build_dependency)
+    if ctx.service == "nexus" and ctx.action in {"start", "restart", "upgrade", "rollback"}:
+        required.add("ollama_local")
+    if ctx.network_required:
+        required.add("nexus_repository")
+    return frozenset(required)
+
+
+def _finite_nonnegative(value: Any) -> float | None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def _evaluate_dependencies(
+    dependencies: Any,
+    policy: Mapping[str, Any],
+    forbidden: Iterable[str],
+    required: Iterable[str],
+) -> list[str]:
+    if not isinstance(dependencies, list):
+        return ["dependency billing evidence must be a list"]
     failures: list[str] = []
-    total = 0.0
+    provided: dict[str, dict[str, Any]] = {}
+    required_set = frozenset(required)
     forbidden_set = frozenset(forbidden)
     for index, dep in enumerate(dependencies):
         label = f"dependency #{index}"
         if not isinstance(dep, dict):
             failures.append(f"{label} is malformed")
             continue
-        name = dep.get("name")
-        if isinstance(name, str) and name:
-            label = f"dependency '{name}'"
+        dep_id = dep.get("id")
+        if not isinstance(dep_id, str) or dep_id not in DEPENDENCY_IDS:
+            failures.append(f"{label} has a missing or unknown stable dependency id")
+            continue
+        if dep_id in provided:
+            failures.append(f"duplicate dependency id '{dep_id}'")
+            continue
+        provided[dep_id] = dep
+
+    for dep_id in sorted(required_set - provided.keys()):
+        failures.append(f"required dependency '{dep_id}' is missing")
+
+    total = 0.0
+    for dep_id in sorted(required_set & provided.keys()):
+        dep = provided[dep_id]
+        label = f"dependency '{dep_id}'"
         billing = dep.get("billing")
         if billing not in ACCEPTED_BILLING:
             failures.append(f"{label} billing is '{billing}'; unknown or variable billing is denied")
             continue
-        if not isinstance(dep.get("evidence"), str) or not dep["evidence"].strip():
+        evidence = dep.get("evidence")
+        if (
+            not isinstance(evidence, str)
+            or not evidence.strip()
+            or evidence.strip().casefold() in {"unknown", "tbd", "todo", "n/a", "none"}
+        ):
             failures.append(f"{label} has no billing evidence")
         if dep.get("variableCharges") is not False:
             failures.append(f"{label} must record variableCharges=false")
@@ -233,8 +326,8 @@ def _evaluate_dependencies(dependencies: Any, policy: Mapping[str, Any], forbidd
                     failures.append(f"{label} provider {provider} is not permitted by the cost policy")
                 elif status == "approval_required" and dep.get("ownerApproved") is not True:
                     failures.append(f"{label} provider {provider} requires Owner approval")
-        monthly = dep.get("monthlyUsd")
-        if not isinstance(monthly, (int, float)) or isinstance(monthly, bool) or monthly < 0:
+        monthly = _finite_nonnegative(dep.get("monthlyUsd"))
+        if monthly is None:
             failures.append(f"{label} monthlyUsd is missing or invalid")
             continue
         if billing in ("no_charge", "existing_fixed") and monthly != 0:
@@ -242,9 +335,13 @@ def _evaluate_dependencies(dependencies: Any, policy: Mapping[str, Any], forbidd
         if billing == "fixed_subscription":
             if dep.get("ownerApproved") is not True:
                 failures.append(f"{label} fixed subscription is not Owner-approved")
-            total += float(monthly)
-    budget = float(policy["fixed_monthly_budget_usd"])
-    if total > budget:
+            total += monthly
+            if not math.isfinite(total):
+                failures.append("fixed subscriptions total is not finite")
+    budget = _finite_nonnegative(policy.get("fixed_monthly_budget_usd"))
+    if budget is None:
+        failures.append("fixed monthly budget is invalid")
+    elif math.isfinite(total) and total > budget:
         failures.append(f"fixed subscriptions total {total:.2f} USD exceeds the {budget:.2f} USD budget")
     return failures
 

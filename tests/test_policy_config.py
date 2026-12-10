@@ -72,38 +72,119 @@ class AdmissionTests(TempDirTestCase):
 
     def test_unknown_billing_is_denied(self) -> None:
         doc = copy.deepcopy(self.doc)
-        doc["dependencies"][1]["billing"] = "unknown"
+        doc["dependencies"][0]["billing"] = "unknown"
         self.assertTrue(any("unknown or variable billing is denied" in f for f in self.failures(doc)))
 
     def test_variable_billing_is_denied(self) -> None:
         doc = copy.deepcopy(self.doc)
-        doc["dependencies"][1]["billing"] = "usage_based"
+        doc["dependencies"][0]["billing"] = "usage_based"
         self.assertTrue(self.failures(doc))
-        doc["dependencies"][1]["billing"] = "no_charge"
-        doc["dependencies"][1]["variableCharges"] = True
+        doc["dependencies"][0]["billing"] = "no_charge"
+        doc["dependencies"][0]["variableCharges"] = True
         self.assertTrue(any("variableCharges=false" in f for f in self.failures(doc)))
 
     def test_fixed_subscription_requires_approval_and_budget(self) -> None:
         doc = copy.deepcopy(self.doc)
-        doc["dependencies"].append(
-            {"name": "vps", "billing": "fixed_subscription", "monthlyUsd": 4, "variableCharges": False, "evidence": "quote"}
-        )
+        dependency = next(dep for dep in doc["dependencies"] if dep.get("id") == "host_compute")
+        dependency.update({"billing": "fixed_subscription", "monthlyUsd": 4, "evidence": "fixture: VPS quote"})
         self.assertTrue(any("not Owner-approved" in f for f in self.failures(doc)))
-        doc["dependencies"][-1]["ownerApproved"] = True
+        dependency["ownerApproved"] = True
         self.assertEqual(self.failures(doc), [])
-        doc["dependencies"][-1]["monthlyUsd"] = 5.01
+        dependency["monthlyUsd"] = 5.01
         self.assertTrue(any("exceeds" in f for f in self.failures(doc)))
+
+    def test_nan_and_infinite_monthly_amounts_are_rejected(self) -> None:
+        for amount in (float("nan"), float("inf"), float("-inf"), True):
+            with self.subTest(amount=amount):
+                doc = copy.deepcopy(self.doc)
+                dependency = next(dep for dep in doc["dependencies"] if dep.get("id") == "host_compute")
+                dependency.update({
+                    "billing": "fixed_subscription",
+                    "monthlyUsd": amount,
+                    "ownerApproved": True,
+                    "evidence": "fixture: subscription quote",
+                })
+                self.assertTrue(self.failures(doc))
+
+    def test_aggregate_overflow_and_ambiguous_evidence_are_rejected(self) -> None:
+        doc = copy.deepcopy(self.doc)
+        for dep_id in ("host_compute", "chronos_build_downloads"):
+            dependency = next(dep for dep in doc["dependencies"] if dep.get("id") == dep_id)
+            dependency.update({
+                "billing": "fixed_subscription",
+                "monthlyUsd": 1e308,
+                "ownerApproved": True,
+                "evidence": "fixture: approved quote",
+            })
+        build_ctx = AdmissionContext(
+            service="chronos-graph",
+            environment="pilot-synthetic",
+            host_id=HOSTNAME,
+            action="build",
+        )
+        self.assertTrue(any("not finite" in failure for failure in self.failures(doc, build_ctx)))
+
+        doc = copy.deepcopy(self.doc)
+        doc["dependencies"][0]["evidence"] = "TBD"
+        self.assertTrue(any("billing evidence" in failure for failure in self.failures(doc)))
+
+    def test_required_dependencies_are_stable_and_action_specific(self) -> None:
+        doc = copy.deepcopy(self.doc)
+        doc["dependencies"][1]["billing"] = "unknown"
+        self.assertEqual(self.failures(doc), [], "unused private ingress must not block a local start")
+
+        doc["dependencies"] = [dep for dep in doc["dependencies"] if dep.get("id") != "host_compute"]
+        self.assertTrue(any("host_compute" in failure for failure in self.failures(doc)))
+
+        build_doc = copy.deepcopy(self.doc)
+        build_doc["dependencies"] = [
+            dep for dep in build_doc["dependencies"] if dep.get("id") != "chronos_build_downloads"
+        ]
+        build_ctx = AdmissionContext(
+            service="chronos-graph",
+            environment="pilot-synthetic",
+            host_id=HOSTNAME,
+            action="build",
+        )
+        self.assertTrue(any("chronos_build_downloads" in failure for failure in self.failures(build_doc, build_ctx)))
+
+    def test_network_admission_binds_repository_identity(self) -> None:
+        ctx = AdmissionContext(
+            service="nexus",
+            environment="pilot",
+            host_id=HOSTNAME,
+            action="prepare",
+            network_required=True,
+            network_repository="https://github.com/yohi/nexus.git",
+        )
+        doc = admission_doc("nexus", "pilot")
+        self.assertEqual(evaluate_admission(doc, ctx, self.policy, hostname=HOSTNAME), [])
+        doc["network"]["approvedRepositories"] = ["https://attacker.invalid/nexus.git"]
+        self.assertTrue(any("approved network destination" in failure for failure in evaluate_admission(
+            doc, ctx, self.policy, hostname=HOSTNAME
+        )))
+        doc = admission_doc("nexus", "pilot")
+        repository = next(dep for dep in doc["dependencies"] if dep.get("id") == "nexus_repository")
+        repository["repository"] = "https://attacker.invalid/nexus.git"
+        self.assertTrue(any("cost evidence" in failure for failure in evaluate_admission(
+            doc, ctx, self.policy, hostname=HOSTNAME
+        )))
+
+    def test_duplicate_dependency_ids_are_rejected(self) -> None:
+        doc = copy.deepcopy(self.doc)
+        doc["dependencies"].append(copy.deepcopy(doc["dependencies"][0]))
+        self.assertTrue(any("duplicate dependency id" in failure for failure in self.failures(doc)))
 
     def test_policy_denied_provider_is_refused(self) -> None:
         doc = copy.deepcopy(self.doc)
-        doc["dependencies"][1]["provider"] = "cloudflare.workers_paid"
+        doc["dependencies"][0]["provider"] = "cloudflare.workers_paid"
         self.assertTrue(any("not permitted" in f for f in self.failures(doc)))
-        doc["dependencies"][1]["provider"] = "compute.fixed_price_vps"
+        doc["dependencies"][0]["provider"] = "compute.fixed_price_vps"
         self.assertTrue(any("requires Owner approval" in f for f in self.failures(doc)))
 
     def test_service_forbidden_provider(self) -> None:
         doc = copy.deepcopy(self.doc)
-        doc["dependencies"][1]["provider"] = "cloudflare.tunnel"
+        doc["dependencies"][0]["provider"] = "cloudflare.tunnel"
         ctx = AdmissionContext(
             service="chronos-graph",
             environment="pilot-synthetic",

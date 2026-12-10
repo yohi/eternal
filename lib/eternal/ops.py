@@ -84,7 +84,10 @@ def https_probe(port: int, path: str, *, ca_file: Path, timeout: float = 4.0) ->
         conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=context)
         conn.request("GET", path)
         response = conn.getresponse()
-        body = response.read(512).decode("utf-8", "replace")
+        raw_body = response.read(64 * 1024 + 1)
+        if len(raw_body) > 64 * 1024:
+            return Probe(response.status, "")
+        body = raw_body.decode("utf-8", "replace")
         return Probe(response.status, body)
     except (OSError, ssl.SSLError):
         return Probe(None, "")

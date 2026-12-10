@@ -291,13 +291,37 @@ class ChronosDeployment:
         if runner.which("iptables") is None:
             checks.fail("iptables not found; runtime no-egress cannot be enforced")
             return
-        for chain in ("DOCKER-USER", "INPUT"):
+        rules_by_chain: dict[str, list[str]] = {}
+        for chain in ("FORWARD", "DOCKER-USER", "INPUT"):
             result = runner.run(["iptables", "-S", chain], check=False)
-            present = result.returncode == 0 and any(_is_guard_rule(line, chain, bridge) for line in result.stdout.splitlines())
+            if result.returncode != 0:
+                checks.fail(f"UNKNOWN: cannot inspect iptables chain {chain}; egress enforcement is unverified")
+                continue
+            rules_by_chain[chain] = [
+                line for line in result.stdout.splitlines() if line.split()[:2] == ["-A", chain]
+            ]
+
+        forward = rules_by_chain.get("FORWARD")
+        if forward is not None:
             checks.require(
-                present,
-                f"egress guard present in {chain} for {bridge}",
-                f"egress guard rule missing in {chain} for {bridge} (run 'egress-guard apply')",
+                bool(forward) and forward[0].split() == ["-A", "FORWARD", "-j", "DOCKER-USER"],
+                "DOCKER-USER is first in FORWARD",
+                "egress guard is unreachable: FORWARD does not enter DOCKER-USER first",
+            )
+
+        for chain in ("DOCKER-USER", "INPUT"):
+            if chain not in rules_by_chain:
+                continue
+            expected = _guard_rule_spec(chain, bridge)
+            matches = [line for line in rules_by_chain[chain] if line.split() == expected]
+            similar = [
+                line for line in rules_by_chain[chain]
+                if _is_guard_rule(line, chain, bridge) and line.split() != expected
+            ]
+            checks.require(
+                not similar and len(matches) == 1 and bool(rules_by_chain[chain]) and rules_by_chain[chain][0].split() == expected,
+                f"egress guard is first and unique in {chain} for {bridge}",
+                f"egress guard is missing, duplicated, preempted, or malformed in {chain} for {bridge}",
             )
 
     def preflight(self, *, for_build: bool = False, check_egress: bool = True) -> Checks:
@@ -541,11 +565,34 @@ class ChronosDeployment:
         if self.host.euid() != 0:
             raise EternalError("egress-guard apply must run as root on the target host")
         self._admit("start", self.state.load().get("current"))
+        inspected: dict[str, list[str]] = {}
+        for chain in ("FORWARD", "DOCKER-USER", "INPUT"):
+            result = self.host.runner.run(["iptables", "-S", chain], check=False)
+            if result.returncode != 0:
+                raise EternalError(f"cannot inspect iptables chain {chain}; refusing to apply an unverifiable guard")
+            inspected[chain] = [
+                line for line in result.stdout.splitlines() if line.split()[:2] == ["-A", chain]
+            ]
+        if not inspected["FORWARD"] or inspected["FORWARD"][0].split() != ["-A", "FORWARD", "-j", "DOCKER-USER"]:
+            raise EternalError("DOCKER-USER is not first in FORWARD; refusing an ineffective egress guard")
+
         for rule in self.egress_guard_rules():
             chain, spec = rule[0], rule[1:]
-            exists = self.host.runner.run(["iptables", "-C", chain, *spec], check=False).returncode == 0
-            if not exists:
+            expected = ["-A", chain, *spec]
+            existing = inspected[chain]
+            if any(_is_guard_rule(line, chain, self.cfg["CHRONOS_BRIDGE_NAME"]) and line.split() != expected for line in existing):
+                raise EternalError(f"unrecognized Eternal-like rule in {chain}; refusing to replace firewall state")
+            matching = sum(line.split() == expected for line in existing)
+            if matching == 1 and existing[0].split() == expected:
+                continue
+            for _ in range(matching):
+                self.host.runner.run(["iptables", "-D", chain, *spec])
+            if matching != 1 or not existing or existing[0].split() != expected:
                 self.host.runner.run(["iptables", "-I", chain, "1", *spec])
+
+        checks = Checks()
+        self.check_egress_guard(checks)
+        checks.raise_if_failed()
         info("egress guard applied (not persistent across reboot; re-run before start)")
 
     def ingress_plan(self) -> list[str]:
@@ -733,7 +780,7 @@ class ChronosDeployment:
             check_owner_mode(checks, target_dir, "restore target", uid=self.host.runtime_uid, gid=self.host.runtime_gid, mode=0o700)
             self.check_registry(checks)
             checks.raise_if_failed()
-            tag = self._artifact(data, current)["tag"]
+            self._artifact(data, current)
             name = "eternal-chronos-restore-check"
             runner = self.host.runner
             runner.run(
@@ -763,7 +810,7 @@ class ChronosDeployment:
                     f"type=bind,source={target_dir},target=/data",
                     "--mount",
                     f"type=bind,source={self.cred_dir},target=/run/chronos/credentials,readonly",
-                    tag,
+                    current,
                 ]
             )
             try:
@@ -836,6 +883,22 @@ def _is_guard_rule(line: str, chain: str, bridge: str) -> bool:
     idx = tokens.index("--ctstate")
     states = set(tokens[idx + 1].split(","))
     return tokens[idx - 1] == "!" and states == {"RELATED", "ESTABLISHED"}
+
+
+def _guard_rule_spec(chain: str, bridge: str) -> list[str]:
+    return [
+        "-A",
+        chain,
+        "-i",
+        bridge,
+        "-m",
+        "conntrack",
+        "!",
+        "--ctstate",
+        "RELATED,ESTABLISHED",
+        "-j",
+        "DROP",
+    ]
 
 
 def _copy_fsync(src: Path, dest: Path) -> None:

@@ -77,7 +77,14 @@ REMOTE_TOOLS = frozenset(
         "index_status",
     }
 )
-FORBIDDEN_GIT_KEYS = ("include.", "includeif.", "filter.", "core.fsmonitor", "core.hookspath")
+FORBIDDEN_GIT_KEYS = (
+    "include.",
+    "includeif.",
+    "filter.",
+    "core.fsmonitor",
+    "core.hookspath",
+    "url.",
+)
 WORKSPACE_ID = r"[a-z0-9][a-z0-9-]{0,62}"
 _ABS = r"/[^\s,]*"
 _TOKEN_FIELDS = {"id", "sha256", "workspaces"}
@@ -268,7 +275,14 @@ class NexusDeployment:
     def release_dir(self, release: str | None = None) -> Path:
         return self.releases / (release or self.cfg["NX_RELEASE"])
 
-    def _admit(self, action: str, *, release: str | None = None, commit: str | None = None) -> None:
+    def _admit(
+        self,
+        action: str,
+        *,
+        release: str | None = None,
+        commit: str | None = None,
+        network_required: bool = False,
+    ) -> None:
         require_admission(
             Path(self.cfg["ETERNAL_ADMISSION_FILE"]),
             AdmissionContext(
@@ -279,6 +293,8 @@ class NexusDeployment:
                 release=release,
                 workspace_commit=commit,
                 forbidden_providers=frozenset({"cloudflare.tunnel", "cloudflare.workers_paid", "cloudflare.containers"}),
+                network_required=network_required,
+                network_repository=self.cfg["NX_REPOSITORY_URL"] if network_required else None,
             ),
             policy_path=self.host.policy_path,
             hostname=self.host.hostname,
@@ -597,7 +613,25 @@ class NexusDeployment:
             )
 
     def _git(self, *args: str, check: bool = True) -> Any:
-        return self.host.runner.run(["git", "-c", f"safe.directory={self.clone}", "-C", str(self.clone), *args], check=check)
+        return self.host.runner.run(
+            ["git", "-c", f"safe.directory={self.clone}", "-C", str(self.clone), *args],
+            env=self._git_environment(),
+            check=check,
+        )
+
+    @staticmethod
+    def _git_environment() -> dict[str, str]:
+        return {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+
+    def _assert_repository_origin(self) -> None:
+        expected = self.cfg["NX_REPOSITORY_URL"]
+        raw_origin = self._git("config", "--local", "--get", "remote.origin.url", check=False)
+        if raw_origin.returncode != 0 or raw_origin.stdout.strip() != expected:
+            raise EternalError("Nexus clone origin does not match the configured repository")
+        effective_origins = self._git("remote", "get-url", "--all", "origin", check=False)
+        origins = [line.strip() for line in effective_origins.stdout.splitlines() if line.strip()]
+        if effective_origins.returncode != 0 or origins != [expected]:
+            raise EternalError("Nexus clone effective origin does not match the configured repository")
 
     def _check_clone(self, checks: Checks, service_uid: int, owner_uid: int) -> None:
         st = check_owner_mode(checks, self.clone, "clone", uid=owner_uid, forbid_bits=0o022)
@@ -614,6 +648,10 @@ class NexusDeployment:
         checks.require(head == self.cfg["NX_APPROVED_COMMIT"], "clone HEAD is the approved commit", "clone HEAD is not the approved commit")
         status = self._git("status", "--porcelain", "--untracked-files=all", check=False)
         checks.require(status.returncode == 0 and status.stdout.strip() == "", "clone status clean", "clone status is not clean")
+        try:
+            self._assert_repository_origin()
+        except EternalError:
+            checks.fail("clone origin or effective Git destination does not match the configured repository")
         keys = (
             self.host.runner.run(["git", "config", "--file", str(self.clone / ".git" / "config"), "--list", "--name-only"], check=False)
             .stdout.lower()
@@ -647,12 +685,19 @@ class NexusDeployment:
             return
         model = self.cfg["NX_EMBED_MODEL"]
         try:
-            names = {m.get("name", "") for m in json.loads(probe.body).get("models", [])}
-        except (json.JSONDecodeError, AttributeError):
-            names = set()
+            payload = json.loads(probe.body)
+        except json.JSONDecodeError:
+            payload = None
+        names: set[str] = set()
+        if isinstance(payload, dict) and isinstance(payload.get("models"), list):
+            names = {
+                entry["name"]
+                for entry in payload["models"]
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+            }
         accepted = {model, f"{model}:latest"} if ":" not in model else {model}
         checks.require(
-            bool(names & accepted) or model in probe.body,
+            bool(names & accepted),
             "Ollama has the configured embedding model",
             "Ollama does not list the configured embedding model",
         )
@@ -727,11 +772,12 @@ class NexusDeployment:
         """Create directories, the dedicated clone and the witness directory (idempotent, non-destructive)."""
         self._require_root("prepare")
         commit = self.cfg["NX_APPROVED_COMMIT"]
-        self._admit("install", commit=commit)
+        self._admit("prepare", commit=commit, network_required=True)
         account = self.service_account()
         proxy = self.proxy_account()
         owner = self.clone_owner()
         with self._op_lock():
+            self._assert_inactive_if_configured()
             ensure_dir(self.base, mode=0o755, uid=0, gid=0)
             ensure_dir(self.state_dir, mode=0o700, uid=0, gid=0)
             ensure_dir(self.backup_dir, mode=0o700, uid=0, gid=0)
@@ -740,10 +786,14 @@ class NexusDeployment:
             ensure_dir(self.secrets_dir, mode=0o750, uid=0, gid=account.pw_gid)
             ensure_dir(self.proxy_dir, mode=0o750, uid=0, gid=proxy.pw_gid)
             if not self.clone.exists():
-                self.host.runner.run(["git", "clone", "-q", "--no-checkout", self.cfg["NX_REPOSITORY_URL"], str(self.clone)])
+                self.host.runner.run(
+                    ["git", "clone", "-q", "--no-checkout", self.cfg["NX_REPOSITORY_URL"], str(self.clone)],
+                    env=self._git_environment(),
+                )
                 self._git("-c", "advice.detachedHead=false", "checkout", "-q", "--detach", commit)
             elif self._git("rev-parse", "HEAD").stdout.strip() != commit:
                 raise EternalError("existing clone is at another commit; use 'update-commit'")
+            self._assert_repository_origin()
             self._finalize_clone(account.pw_uid, owner.pw_uid, owner.pw_gid)
             self._write_configs(self.storage_dir())
             info("prepared; add token hashes with 'tokens add', then run 'preflight'")
@@ -818,11 +868,12 @@ class NexusDeployment:
             raise EternalError("commit must be a full 40-hex SHA-1")
         if commit != self.cfg["NX_APPROVED_COMMIT"]:
             raise EternalError("set NX_APPROVED_COMMIT to the new commit in the host configuration first")
-        self._admit("upgrade", release=self.cfg["NX_RELEASE"], commit=commit)
+        self._admit("update_commit", release=self.cfg["NX_RELEASE"], commit=commit, network_required=True)
         account, owner = self.service_account(), self.clone_owner()
         with self._op_lock():
             data = self.state.load()
-            self._systemctl("stop", UNIT_NAME, check=False)
+            self._assert_repository_origin()
+            self._stop_and_verify()
             self._git("fetch", "-q", "origin", commit)
             self._git("-c", "advice.detachedHead=false", "checkout", "-q", "--detach", commit)
             self._finalize_clone(account.pw_uid, owner.pw_uid, owner.pw_gid)
@@ -839,6 +890,7 @@ class NexusDeployment:
         release, commit = self.cfg["NX_RELEASE"], self.cfg["NX_APPROVED_COMMIT"]
         self._admit("start", release=release, commit=commit)
         with self._op_lock():
+            self._assert_inactive_if_configured()
             self._start_locked(self.state.load(), release, commit)
 
     def _start_locked(self, data: dict[str, Any], release: str, commit: str) -> None:
@@ -886,14 +938,15 @@ class NexusDeployment:
 
     def stop(self) -> None:
         self._require_root("stop")
-        self._systemctl("stop", UNIT_NAME)
+        with self._op_lock():
+            self._stop_and_verify()
 
     def restart(self) -> None:
         self._require_root("restart")
         release, commit = self.cfg["NX_RELEASE"], self.cfg["NX_APPROVED_COMMIT"]
         self._admit("restart", release=release, commit=commit)
         with self._op_lock():
-            self._systemctl("stop", UNIT_NAME, check=False)
+            self._stop_and_verify()
             self._start_locked(self.state.load(), release, commit)
 
     def status(self) -> dict[str, Any]:
@@ -928,7 +981,7 @@ class NexusDeployment:
         self._admit("upgrade", release=release, commit=self.cfg["NX_APPROVED_COMMIT"])
         with self._op_lock():
             data = self.state.load()
-            self._systemctl("stop", UNIT_NAME, check=False)
+            self._stop_and_verify()
             self.state.record(data, "upgrade", release=release)
             self._start_locked(data, release, self.cfg["NX_APPROVED_COMMIT"])
 
@@ -945,12 +998,30 @@ class NexusDeployment:
         self._admit("rollback", release=release, commit=commit)
         account, owner = self.service_account(), self.clone_owner()
         with self._op_lock():
-            self._systemctl("stop", UNIT_NAME, check=False)
+            self._stop_and_verify()
             if self._git("rev-parse", "HEAD").stdout.strip() != commit:
                 self._git("-c", "advice.detachedHead=false", "checkout", "-q", "--detach", commit)
                 self._finalize_clone(account.pw_uid, owner.pw_uid, owner.pw_gid)
             self.state.record(data, "rollback", release=release, commit=commit)
             self._start_locked(data, release, commit)
+
+    def _assert_inactive_if_configured(self) -> None:
+        if self.host.unit_path.exists():
+            self._assert_inactive()
+
+    def _assert_inactive(self) -> None:
+        status = self._systemctl("is-active", UNIT_NAME, check=False)
+        if status.returncode != 3 or status.stdout.strip() != "inactive":
+            raise EternalError("Nexus service is not confirmed inactive; refusing configuration changes")
+        main_pid = self._systemctl("show", "--property=MainPID", "--value", UNIT_NAME, check=False)
+        if main_pid.returncode != 0 or main_pid.stdout.strip() != "0":
+            raise EternalError("Nexus service has a residual or unknown main process; refusing configuration changes")
+
+    def _stop_and_verify(self) -> None:
+        result = self._systemctl("stop", UNIT_NAME, check=False)
+        if result.returncode != 0:
+            raise EternalError("Nexus service stop failed; refusing further changes")
+        self._assert_inactive()
 
     # ---- tokens --------------------------------------------------------
 

@@ -32,6 +32,8 @@ class GuardOnlyRunner(Runner):
     def run(self, argv, **kwargs):  # noqa: ANN001, ANN003, ANN201
         if argv[0] == "iptables":
             chain = argv[2]
+            if chain == "FORWARD":
+                return Result(0, "-A FORWARD -j DOCKER-USER\n")
             return Result(0, f"-A {chain} -i br-eternal-cg -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP\n")
         if argv[0] == "docker":
             return Result(0, "")
