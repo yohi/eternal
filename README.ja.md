@@ -15,7 +15,7 @@ Eternalは、プロダクトの開発リポジトリから独立して、運用�
 
 まず[アーキテクチャ](docs/architecture.md)と[費用ポリシー](policies/cost-policy.yaml)を確認してください。個別サービスの構成を追加する前に、上流リリース、対象環境、認可境界、永続化要件、課金条件を特定します。
 
-最初のデプロイ候補はChronosGraphです。NexusはLocal-firstを維持し、Remote Accessを追加する場合も上流のWorktree分離と認可制約を維持します。
+ChronosGraph v3.3.1とNexus v3.0.0ではRemote MCP Pilotとバージョン固定の上流デプロイ契約がリリースされています。最初のデプロイ候補は引き続きChronosGraphです。いずれもEternalでのデプロイ適格性確認・実際の配置は未実施です。[ChronosGraph Pilot](docs/architecture.md#first-pilot-chronosgraph)と[Nexus連携](docs/architecture.md#nexus-integration)を参照してください。
 
 ## ドキュメント
 

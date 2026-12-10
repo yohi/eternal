@@ -35,11 +35,11 @@ Proposed, not approved for provisioning. Prefer one existing operator-owned Linu
 | Component | Proposed minimal pilot |
 | --- | --- |
 | Environment | Isolated personal pilot, no production or company data, no migration of an existing memory store |
-| Runtime | One upstream-supported ChronosGraph container or equivalent verified CPython artifact; Compose is preferred if the upstream artifact supports it |
+| Runtime | One container built from the selected immutable ChronosGraph source and upstream Dockerfile; Compose using the upstream reference as a starting point |
 | Access | Private LAN HTTPS as the first candidate; an existing approved Tailscale network can be considered for off-LAN clients after eligibility verification |
-| Authentication | Upstream-supported scoped client credentials with explicit project authorization; exact mechanism/client versions to be confirmed upstream, not invented here |
+| Authentication | Upstream static scoped Bearer credentials, one project per credential; OpenCode 2.4.2 is the first client candidate |
 | Storage | Dedicated SQLite database on host-local persistent filesystem, graph enabled, in-memory cache; no shared network filesystem |
-| Embedding | Local model, pinned identity and compatible dimension; no paid API or automatic external fallback |
+| Embedding | Upstream pinned local ruri-v3-310m, 768 dimensions; offline runtime, no paid API or external fallback |
 | Ingestion | Selective explicit save/search; no turn-end bulk capture, URL ingestion or administrative/prune operations remotely in this pilot |
 | Data | Synthetic, non-sensitive fixtures only; no source, personal memory or conversation-history transfer |
 | Monitoring | Private readiness/liveness and bounded local metrics/logs; no external telemetry |
@@ -48,17 +48,17 @@ Proposed, not approved for provisioning. Prefer one existing operator-owned Linu
 
 ### Upstream evidence and blockers
 
-The inspected ChronosGraph baseline is [master commit 6eaf561](https://github.com/yohi/chronos-graph/tree/6eaf561a36cb80d6b57d7d18a2ddfacb16abf70b), with [SPEC section 7.1.1](https://github.com/yohi/chronos-graph/blob/6eaf561a36cb80d6b57d7d18a2ddfacb16abf70b/SPEC.md) documenting stdio only and remote transport/authentication as future work. The [configuration reference](https://github.com/yohi/chronos-graph/blob/6eaf561a36cb80d6b57d7d18a2ddfacb16abf70b/docs/configuration.md) documents SQLite, local-model embedding, internal graph and in-memory cache. GitHub reports [v3.2.1](https://github.com/yohi/chronos-graph/releases/tag/v3.2.1) as the latest release at inspection; neither that release nor the inspected commit is selected as a remote deployment artifact.
+[ChronosGraph v3.3.0](https://github.com/yohi/chronos-graph/releases/tag/v3.3.0) delivered the remote pilot in [PR #387](https://github.com/yohi/chronos-graph/pull/387); [Issue #386](https://github.com/yohi/chronos-graph/issues/386) is closed. [v3.3.1](https://github.com/yohi/chronos-graph/releases/tag/v3.3.1) (commit `6f9ed86f2b157e8cfb86287934b458a36624f26f`) updates the documentation. Use its [remote MCP contract](https://github.com/yohi/chronos-graph/blob/v3.3.1/docs/remote-mcp.md), including the [verification record](https://github.com/yohi/chronos-graph/blob/v3.3.1/docs/remote-mcp.md#12-verification-record), and [reference container composition](https://github.com/yohi/chronos-graph/blob/v3.3.1/docker/remote/compose.example.yml). These are upstream evidence and inputs, not an Eternal deployment definition.
 
-- **Upstream readiness: BLOCKED.** Need a versioned, explicitly remote-capable artifact, actual Streamable HTTP and authentication/authorization contract, project identity independent of caller/server cwd, remote tool scope, startup/readiness, shutdown and persistence behavior. No proxy of stdio to manufacture readiness.
-- **Artifact: UNSELECTED.** Pin a future eligible image digest or full source commit with provenance once upstream support exists. Exact runtime flags, local embedding model identity and compatible vector dimension must be confirmed against that artifact. The current setting names are evidence of configuration candidates only.
-- **Host/access/client: UNVERIFIED.** The private LAN is a proposed topology, not a checked network. Owner must select the exact host, endpoint, TLS trust, allowed clients, credentials and authorized project. If off-LAN access is required, verify Tailscale or another proposed access mechanism against the same contract.
-- **Cost and data: UNVERIFIED.** No new billable service is necessary in the proposed topology, but actual host, network, model acquisition, DNS/TLS and dependency costs/egress must be verified before provisioning. The runtime must not transmit memory or telemetry to external providers. Acquire dependencies/model assets only through approved destinations and without sending memory data.
-- **Live validation: NOT_RUN.** No infrastructure, client configuration, secret, project or persistent volume was created.
+- **Upstream capability: RELEASED.** The original pilot records Stage A (SDK), Stage B (application/container integration), and Stage C (actual OpenCode 2.4.2) as passed. Two independent client sessions using distinct credentials shared synthetic memory after session termination and server restart. Offline container execution, credential revocation, backup and isolated restore are recorded. The record is not a new run against every release; Claude Code remains NOT_RUN. The latest v3.3.1 commit has successful build/publish and CodeQL checks but a failed [SonarCloud Scan step](https://github.com/yohi/chronos-graph/actions/runs/48502036049); do not claim fully green CI. Its exact failure cause is unverified here.
+- **Artifact: CANDIDATE_IDENTIFIED, NOT_ADMITTED.** v3.3.1 is the proposed source baseline. Pin the full commit, base digest, locked dependencies and model revision per upstream, record the built image digest and verify provenance. Upstream pilot measured 10.4 GB expanded / 3.5 GB content, so confirm disk capacity and resource limits. No registry-published remote image is assumed.
+- **Host/access/client: UNVERIFIED.** Select exact host, private endpoint, TLS trust, Host/Origin allowlists, local volume permissions (UID/GID 10001), dedicated credentials directory and authorized synthetic project. Validate selected client headers and configuration (OpenCode 2.4.2 `mcp.servers`, `protocol: "legacy"`, `oauth: false` per upstream). Private LAN HTTPS remains a candidate; Tailscale may be considered after its eligibility and configuration are verified.
+- **Cost/security/data: UNVERIFIED.** Verify host capacity, billing terms, approved build/model download destinations, runtime no-egress enforcement, secret handling and bounded sanitized logs. Review the documented SDK advisory mitigations, possible late-created library logger bypass, non-idempotent save timeouts and forced termination limits. Keep this pilot synthetic-only; real-data admission requires separate authorization and evidence.
+- **Eternal Stage D: NOT_RUN.** No deployment definition, infrastructure, client configuration, credential, project or persistent volume has been created by this update.
 
 ### Pilot verification and decision
 
-After upstream readiness and a separate Owner authorization, implement a service-specific deployment definition that satisfies the admission fields in [SPEC.md](../SPEC.md#32-deployment-admission). Use a disposable isolated fixture volume first.
+With the upstream capability now released, and after separate Owner authorization, implement a service-specific deployment definition that satisfies the admission fields in [SPEC.md](../SPEC.md#32-deployment-admission). Use a disposable isolated fixture volume first.
 
 | Check | Required observation before expanding usage |
 | --- | --- |
@@ -70,13 +70,15 @@ After upstream readiness and a separate Owner authorization, implement a service
 | Recovery | Create an upstream-compatible consistent backup, restore into a separate isolated volume, verify the synthetic memory, and confirm prior artifact/schema compatibility or a documented restore requirement |
 | Observability and cost | Operational logs and health contain no fixture payloads or credentials; effective egress rules and dependency/billing evidence support the no-variable-charge policy |
 
-These are future acceptance tests, not executed results. If all prerequisites are eventually met, the Owner may approve a limited pilot. Failure of an authorization, data-isolation, persistence or billing gate prevents the affected live use; unrelated offline work can continue.
+These are Eternal environment acceptance tests, not new executed results; upstream observations do not substitute for them. A bounded synthetic pilot requires explicit authorization for its exact environment and actions. Expansion to real-data use requires a separate decision after the applicable evidence is established. Failure of an authorization, data-isolation, persistence or billing gate prevents the affected live use; unrelated offline work can continue.
 
 ## Nexus integration
 
-[Nexus #389](https://github.com/yohi/nexus/issues/389) describes the proposed product-side evolution. The [v2.12.0 specification](https://github.com/yohi/nexus/blob/v2.12.0/SPEC.md) documents a loopback-only HTTP server and project/worktree ownership constraints. The release is not an eligible remote artifact. Eternal does not change those constraints or own workspace routing.
+The upstream [Nexus v3.0.0 release](https://github.com/yohi/nexus/releases/tag/v3.0.0) includes the Managed Remote pilot. The upstream contract dependency of [Nexus #389](https://github.com/yohi/nexus/issues/389) is now fulfilled for that scope. Use the [versioned integration contract](https://github.com/yohi/nexus/blob/v3.0.0/docs/remote/eternal-integration-contract.md) rather than the earlier v2.12.0 proposal. The immutable release commit is `fc695323a1ad2e5dfe547d9dfeb1bd17f5d8a535`; the [publication workflow](https://github.com/yohi/nexus/actions/runs/48481929932) completed successfully, including GitHub Packages publication. Actual artifact installation, selection and live admission remain unverified here.
 
-The first Nexus candidate, after upstream readiness, may be one fixed authorized host workspace with a read-only tool scope. A multi-workspace manager or shared runtime optimization is not required for the ChronosGraph pilot or the first fixed-workspace Nexus deployment. Worktree-specific storage and source verification remain authoritative; immutable embedding reuse is governed by the upstream contract.
+The first Nexus pilot is one dedicated read-only clone at one separately Owner-approved commit, with independent derived index storage and scoped static Bearer credentials. The private access reference is Tailscale Serve to the separate loopback-only `serve-remote` command. Funnel and public ingress are excluded; the generic provider candidates below do not override the Nexus contract. A Global Manager or shared runtime optimization is not needed. See [SPEC §4.2](../SPEC.md#42-nexus) for Eternal's obligations and the upstream contract for exact runtime and filesystem requirements.
+
+Operator-side verification includes the non-root execution identity, read-only tracked source and Git object store, writable private witness directory, commit-bound storage, local embedding, startup/readiness and denial paths, log retention and approved client secret headers. Verify billing and authorization before any live operation. [Nexus #392](https://github.com/yohi/nexus/issues/392) and [Eternal #2](https://github.com/yohi/eternal/issues/2) track the remaining work; neither is deployment authorization. ChronosGraph remains the first deployment candidate.
 
 ## Provider choices
 
@@ -93,9 +95,9 @@ Do not create new subscriptions or cloud resources to settle architecture questi
 
 ## Incremental adoption and stop point
 
-1. Owner decides whether to accept this common hosting contract and the bounded ChronosGraph pilot proposal.
-2. If separately approved, establish upstream ChronosGraph remote capability and a versioned deployment interface in its own repository. Select the exact deployment target/artifact and close the relevant admission blockers before live provisioning.
-3. Only after separate authorization, create and validate the minimal service-specific deployment in Eternal. Add Nexus when its upstream remote contract is ready.
+1. The common hosting contract is merged; both upstream remote pilots and versioned deployment interfaces are released. Accept the refreshed integration status without treating it as deployment approval.
+2. If separately authorized, create the minimum ChronosGraph deployment definition, select the exact target and immutable artifact, and establish the applicable admission evidence before live provisioning.
+3. With separate environment-specific authorization, run the bounded synthetic ChronosGraph pilot and record the results. Then integrate Nexus against its released contract and [#392](https://github.com/yohi/nexus/issues/392) pre-rollout conditions, with separate authorization.
 4. Abstract shared infrastructure only when a concrete reuse need is demonstrated. No automatic migration of Scribe, OCTG, monitoring or AI Gateway projects.
 
-This architecture task stops at step 1. It does not authorize implementation, configuration changes, exposure, secret creation, deployment, billing changes or further tasks. Related: [Eternal #2](https://github.com/yohi/eternal/issues/2).
+This documentation alignment stops at the Owner decision. It does not authorize deployment implementation, configuration changes, exposure, secret creation, live deployment, billing changes or further tasks. Related: [Eternal #2](https://github.com/yohi/eternal/issues/2).
