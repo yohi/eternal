@@ -143,6 +143,8 @@ class PinTests(unittest.TestCase):
         self.assertIn('test "$(git rev-parse HEAD)" = "$NEXUS_COMMIT"', dockerfile)
         self.assertIn("npm ci", dockerfile)
         self.assertNotIn("npm install", dockerfile)
+        export_stage = dockerfile.split("FROM scratch AS export", 1)[1]
+        self.assertRegex(export_stage, r"(?m)^USER \d+:\d+$")
 
     def test_nexus_build_only_runs_reviewed_dependency_scripts(self) -> None:
         dockerfile = (REPO / "deployments/nexus/build/Dockerfile").read_text()

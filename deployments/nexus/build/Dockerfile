@@ -34,6 +34,8 @@ RUN printf '{"commit":"%s","node":"%s","baseImage":"%s"}\n' \
       > /src/ETERNAL_BUILDINFO.json
 
 FROM scratch AS export
+# The target is exported as files, never run; keep any accidental image use non-root.
+USER 10001:10001
 COPY --from=build /usr/local/bin/node /node/bin/node
 COPY --from=build /src/ETERNAL_BUILDINFO.json /ETERNAL_BUILDINFO.json
 COPY --from=build /src/package.json /src/package-lock.json /app/
