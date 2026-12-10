@@ -15,7 +15,7 @@ Eternalは、プロダクトの開発リポジトリから独立して、運用�
 
 まず[アーキテクチャ](docs/architecture.md)と[費用ポリシー](policies/cost-policy.yaml)を確認してください。個別サービスの構成を追加する前に、上流リリース、対象環境、認可境界、永続化要件、課金条件を特定します。
 
-最初のデプロイ候補はChronosGraphです。NexusはLocal-firstを維持し、Remote Accessを追加する場合も上流のWorktree分離と認可制約を維持します。
+最初のデプロイ候補は引き続きChronosGraphです。Nexus v3.0.0ではManaged Remote Pilotとバージョン固定の[Eternal連携契約](https://github.com/yohi/nexus/blob/v3.0.0/docs/remote/eternal-integration-contract.md)がリリースされました。Eternalでのデプロイ・実機検証は未実施です。[Nexus連携](docs/architecture.md#nexus-integration)を参照してください。
 
 ## ドキュメント
 

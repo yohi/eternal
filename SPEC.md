@@ -75,12 +75,12 @@ ChronosGraph remains the first deployment candidate. The proposed pilot is docum
 
 ### 4.2 Nexus
 
-Nexus remains independently usable in standalone and managed local modes. [Nexus #389](https://github.com/yohi/nexus/issues/389) is the upstream design initiative, not an implemented remote capability. Eternal must wait for a versioned upstream remote contract.
+Nexus remains independently usable in standalone and managed local modes. [Nexus #389](https://github.com/yohi/nexus/issues/389) is closed for the released [v3.0.0](https://github.com/yohi/nexus/releases/tag/v3.0.0) Managed Remote pilot. The [versioned upstream integration contract](https://github.com/yohi/nexus/blob/v3.0.0/docs/remote/eternal-integration-contract.md) and [upstream SPEC §15](https://github.com/yohi/nexus/blob/v3.0.0/SPEC.md#15-managed-remote-pilot) define the product behavior. Upstream contract availability does not establish artifact admission, deployment approval, cost eligibility or live readiness.
 
-- Register explicit authorized workspace roots and bind every remote operation to its intended workspace identity. The remote runtime searches the host's registered source, not an inferred caller cwd or the caller's uncommitted files on another machine.
-- Initial remote candidate is fixed-workspace, read-only search/reference/status; exact tool allowlist and authorization remain upstream decisions. Reindex, arbitrary root selection, administrative and storage/configuration mutations are excluded from the initial remote candidate.
-- Preserve canonical worktree identity, writer admission, freshness checks, independent catalog/index/LSP/DLQ lifecycle, and compatibility-scoped immutable embedding reuse only within the upstream authorized scope. Shared cache is opt-in, not a shared mutable index. Validate container mounts, local filesystem, Git worktree resolution, locking and storage ownership against upstream rules before hosting.
-- No automatic workspace discovery/routing manager, cross-worktree fallback, or shared mutable store. A Global Manager is optional and must not be forced into the first pilot.
+- For this pilot, preserve the upstream fixed-workspace, approved-commit, read-only tool and static Bearer authorization boundaries. The separate `serve-remote` listener binds loopback; its private Tailscale Serve topology excludes Funnel and public ingress. Do not tunnel the existing local-only interface or substitute ingress authentication for upstream authorization.
+- Preserve upstream process, source and storage constraints, including a dedicated non-root UID, read-only dedicated clone, private writable witness directory, external configuration and separate commit-bound storage. Use the upstream contract for exact settings, permissions, lifecycle, logs and recovery. LSP and shared embedding reuse are disabled in this pilot.
+- Before deployment, verify the exact immutable artifact, host/permissions, supported client headers, approved data and revision, private connectivity, cost eligibility and recovery/monitoring under §3. Track remaining upstream conditions through [Nexus #392](https://github.com/yohi/nexus/issues/392) and [Eternal #2](https://github.com/yohi/eternal/issues/2).
+- No automatic workspace discovery, Global Manager, cross-worktree fallback, shared mutable store or release-triggered rollout. The ChronosGraph-first candidate decision remains unchanged.
 
 ## 5. Acceptance boundary
 

@@ -74,9 +74,11 @@ These are future acceptance tests, not executed results. If all prerequisites ar
 
 ## Nexus integration
 
-[Nexus #389](https://github.com/yohi/nexus/issues/389) describes the proposed product-side evolution. The [v2.12.0 specification](https://github.com/yohi/nexus/blob/v2.12.0/SPEC.md) documents a loopback-only HTTP server and project/worktree ownership constraints. The release is not an eligible remote artifact. Eternal does not change those constraints or own workspace routing.
+The upstream [Nexus v3.0.0 release](https://github.com/yohi/nexus/releases/tag/v3.0.0) includes the Managed Remote pilot. The upstream contract dependency of [Nexus #389](https://github.com/yohi/nexus/issues/389) is now fulfilled for that scope. Use the [versioned integration contract](https://github.com/yohi/nexus/blob/v3.0.0/docs/remote/eternal-integration-contract.md) rather than the earlier v2.12.0 proposal. The immutable release commit is `fc695323a1ad2e5dfe547d9dfeb1bd17f5d8a535`; actual artifact selection/availability and live admission remain unverified here.
 
-The first Nexus candidate, after upstream readiness, may be one fixed authorized host workspace with a read-only tool scope. A multi-workspace manager or shared runtime optimization is not required for the ChronosGraph pilot or the first fixed-workspace Nexus deployment. Worktree-specific storage and source verification remain authoritative; immutable embedding reuse is governed by the upstream contract.
+The first Nexus pilot is one dedicated read-only clone at one separately Owner-approved commit, with independent derived index storage and scoped static Bearer credentials. The private access reference is Tailscale Serve to the separate loopback-only `serve-remote` command. Funnel and public ingress are excluded; the generic provider candidates below do not override the Nexus contract. A Global Manager or shared runtime optimization is not needed. See [SPEC §4.2](../SPEC.md#42-nexus) for Eternal's obligations and the upstream contract for exact runtime and filesystem requirements.
+
+Operator-side verification includes the non-root execution identity, read-only tracked source and Git object store, writable private witness directory, commit-bound storage, local embedding, startup/readiness and denial paths, log retention and approved client secret headers. Verify billing and authorization before any live operation. [Nexus #392](https://github.com/yohi/nexus/issues/392) and [Eternal #2](https://github.com/yohi/eternal/issues/2) track the remaining work; neither is deployment authorization. ChronosGraph remains the first deployment candidate.
 
 ## Provider choices
 
@@ -95,7 +97,7 @@ Do not create new subscriptions or cloud resources to settle architecture questi
 
 1. Owner decides whether to accept this common hosting contract and the bounded ChronosGraph pilot proposal.
 2. If separately approved, establish upstream ChronosGraph remote capability and a versioned deployment interface in its own repository. Select the exact deployment target/artifact and close the relevant admission blockers before live provisioning.
-3. Only after separate authorization, create and validate the minimal service-specific deployment in Eternal. Add Nexus when its upstream remote contract is ready.
+3. Only after separate authorization, create and validate the minimal service-specific deployment in Eternal. Add Nexus when the released upstream contract and all applicable hosting admission checks are satisfied, with separate authorization.
 4. Abstract shared infrastructure only when a concrete reuse need is demonstrated. No automatic migration of Scribe, OCTG, monitoring or AI Gateway projects.
 
 This architecture task stops at step 1. It does not authorize implementation, configuration changes, exposure, secret creation, deployment, billing changes or further tasks. Related: [Eternal #2](https://github.com/yohi/eternal/issues/2).
