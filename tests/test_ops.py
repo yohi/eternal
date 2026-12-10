@@ -272,7 +272,9 @@ class TailscaleServeTests(unittest.TestCase):
     def test_foreground_funnel_is_detected(self) -> None:
         payload = {
             "AllowFunnel": {},
-            "Foreground": {"AllowFunnel": {"cg-host.example.ts.net:8443": True}},
+            "Foreground": {
+                "session-id": {"AllowFunnel": {"cg-host.example.ts.net:8443": True}}
+            },
             "TCP": {"8443": {"HTTPS": True}},
             "Web": {
                 "cg-host.example.ts.net:8443": {
@@ -285,6 +287,7 @@ class TailscaleServeTests(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertTrue(any("Funnel is enabled" in finding for finding in findings))
+        self.assertNotIn("cg-host.example.ts.net", str(findings))
 
 
 class StateFileTests(unittest.TestCase):

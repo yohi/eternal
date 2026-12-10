@@ -165,7 +165,12 @@ def check_tailscale_serve(
     if foreground is not None:
         if not isinstance(foreground, dict):
             return False, ["UNKNOWN: tailscale Serve foreground status has an unexpected JSON type"]
-        funnel_sections.append(foreground.get("AllowFunnel") or {})
+        for session_config in foreground.values():
+            if session_config is None:
+                continue
+            if not isinstance(session_config, dict):
+                return False, ["UNKNOWN: tailscale Serve foreground session has an unexpected JSON type"]
+            funnel_sections.append(session_config.get("AllowFunnel") or {})
     for funnel in funnel_sections:
         if not isinstance(funnel, dict):
             return False, ["UNKNOWN: tailscale Serve funnel status has an unexpected JSON type"]
