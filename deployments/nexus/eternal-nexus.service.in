@@ -8,6 +8,8 @@ Description=Eternal Nexus Managed Remote (workspace @WORKSPACE_ID@)
 Documentation=https://github.com/yohi/nexus/blob/v3.0.0/docs/remote/eternal-integration-contract.md
 After=network-online.target
 Wants=network-online.target
+After=eternal-nexus-ollama-tls.service
+BindsTo=eternal-nexus-ollama-tls.service
 StartLimitIntervalSec=600
 StartLimitBurst=3
 
@@ -19,6 +21,7 @@ UMask=0077
 WorkingDirectory=@SERVICE_HOME@
 Environment=HOME=@SERVICE_HOME@
 Environment=PATH=/usr/bin:/bin
+Environment=NODE_EXTRA_CA_CERTS=@OLLAMA_CA_FILE@
 Environment=LANCEDB_LOG=off
 ExecStart=@RELEASE_DIR@/node/bin/node @RELEASE_DIR@/app/dist/bin/nexus.js serve-remote --config @REMOTE_CONFIG@
 KillSignal=SIGTERM

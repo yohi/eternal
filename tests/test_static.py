@@ -144,9 +144,52 @@ class PinTests(unittest.TestCase):
         self.assertIn("npm ci", dockerfile)
         self.assertNotIn("npm install", dockerfile)
 
+    def test_nexus_build_only_runs_reviewed_dependency_scripts(self) -> None:
+        dockerfile = (REPO / "deployments/nexus/build/Dockerfile").read_text()
+        self.assertEqual(dockerfile.count("npm rebuild "), 1)
+        rebuild_start = dockerfile.index("npm rebuild ")
+        rebuild_command = dockerfile[rebuild_start:].split("&& npm run build", 1)[0].replace("\\\n", " ")
+        rebuilt = set(rebuild_command.split()[2:])
+        self.assertEqual(
+            rebuilt,
+            {
+                "better-sqlite3",
+                "esbuild",
+                "tree-sitter",
+                "tree-sitter-c",
+                "tree-sitter-c-sharp",
+                "tree-sitter-cpp",
+                "tree-sitter-go",
+                "tree-sitter-java",
+                "tree-sitter-python",
+                "tree-sitter-rust",
+            },
+        )
+        install = dockerfile.index("npm ci --ignore-scripts")
+        rebuild = rebuild_start
+        build = dockerfile.index("npm run build")
+        self.assertLess(install, rebuild)
+        self.assertLess(rebuild, build)
+        self.assertNotIn("fsevents", rebuilt)
+
+    def test_nexus_tls_proxy_unit_is_loopback_only(self) -> None:
+        unit = (REPO / "deployments/nexus/eternal-nexus-ollama-tls.service.in").read_text()
+        for required in (
+            "IPAddressDeny=any",
+            "IPAddressAllow=localhost",
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+            "NoNewPrivileges=yes",
+            "ProtectSystem=strict",
+            "PartOf=eternal-nexus.service",
+            "Before=eternal-nexus.service",
+        ):
+            self.assertIn(required, unit)
+        self.assertNotRegex(unit, r"(?m)^\[Install\]$")
+
     def test_config_examples_reference_pins(self) -> None:
         text = (REPO / "deployments/nexus/service.env.example").read_text()
         self.assertIn(f"NX_RELEASE={NEXUS_COMMIT}", text)
+        self.assertIn("NX_OLLAMA_URL=https://127.0.0.1:11435", text)
 
 
 class ExampleConfigTests(TempDirTestCase):

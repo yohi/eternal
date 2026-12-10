@@ -18,7 +18,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from helpers import GIB, HOSTNAME, IMAGE_A, TOKEN_HASH_A, FakeClock, ProbeScript, TempDirTestCase, admission_doc, write_env, write_json, write_mountinfo
+from helpers import GIB, HOSTNAME, IMAGE_A, REPO, TOKEN_HASH_A, FakeClock, ProbeScript, TempDirTestCase, admission_doc, write_env, write_json, write_mountinfo
 
 from eternal import chronos, nexus, ops
 from eternal.common import Result, Runner
@@ -38,7 +38,24 @@ class GuardOnlyRunner(Runner):
         return super().run(argv, **kwargs)
 
     def which(self, name: str) -> str | None:
-        return f"/usr/bin/{name}" if name in ("docker", "iptables", "systemctl") else super().which(name)
+        return f"/usr/bin/{name}" if name in ("docker", "iptables", "stunnel", "systemctl") else super().which(name)
+
+
+class NexusBuildRunner(GuardOnlyRunner):
+    """Simulate only the Docker export while keeping installation filesystem operations real."""
+
+    def run(self, argv, **kwargs):  # noqa: ANN001, ANN003, ANN201
+        if argv[:2] == ["docker", "build"]:
+            commit = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("NEXUS_COMMIT="))
+            output = next(arg.split("dest=", 1)[1] for arg in argv if arg.startswith("type=local,dest="))
+            staging = Path(output)
+            (staging / "node" / "bin").mkdir(parents=True)
+            node = staging / "node" / "bin" / "node"
+            node.write_text("#!/bin/sh\n")
+            node.chmod(0o755)
+            (staging / "ETERNAL_BUILDINFO.json").write_text(json.dumps({"commit": commit, "node": "v24.24.0"}))
+            return Result(0, "")
+        return super().run(argv, **kwargs)
 
 
 @unittest.skipUnless(ENABLED, "root-mode fixture tests disabled")
@@ -105,6 +122,7 @@ class ChronosRootTests(TempDirTestCase):
 @unittest.skipUnless(ENABLED, "root-mode fixture tests disabled")
 class NexusRootTests(TempDirTestCase):
     USER = "eternal-nexus-test"
+    PROXY_USER = "eternal-nexus-proxy"
 
     def setUp(self) -> None:
         super().setUp()
@@ -117,6 +135,25 @@ class NexusRootTests(TempDirTestCase):
                             "--shell", "/usr/sbin/nologin", self.USER], check=True)
         os.chmod(home, 0o700)
         self.account = pwd.getpwnam(self.USER)
+        proxy_home = Path("/var/lib") / self.PROXY_USER
+        try:
+            pwd.getpwnam(self.PROXY_USER)
+        except KeyError:
+            subprocess.run(
+                [
+                    "useradd",
+                    "--system",
+                    "--user-group",
+                    "--home-dir",
+                    str(proxy_home),
+                    "--create-home",
+                    "--shell",
+                    "/usr/sbin/nologin",
+                    self.PROXY_USER,
+                ],
+                check=True,
+            )
+        self.proxy_account = pwd.getpwnam(self.PROXY_USER)
         self.base = self.tmp / "base"
         doc = admission_doc("nexus", "pilot")
         doc["artifact"] = {"approvedReleases": ["f" * 40], "approvedWorkspaceCommits": ["1" * 40]}
@@ -127,11 +164,65 @@ class NexusRootTests(TempDirTestCase):
             "NX_WORKSPACE_ID": "fixture-ws", "NX_REPOSITORY_URL": "https://example.invalid/r.git",
             "NX_APPROVED_COMMIT": "1" * 40, "NX_RELEASE": "f" * 40, "NX_EXTERNAL_HOST": "nx.example.ts.net",
         })
+
+        def tls_probe(port: int, path: str, *, ca_file: Path, timeout: float = 4.0) -> ops.Probe:
+            self.assertEqual((port, path, ca_file, timeout), (11435, "/api/tags", self.base / "config" / "ollama-ca.pem", 4.0))
+            return ops.Probe(200, json.dumps({"models": [{"name": "nomic-embed-text:latest"}]}))
+
         self.host = nexus.Host(
             runner=GuardOnlyRunner(), mountinfo=write_mountinfo(self.tmp / "mountinfo", {"/": "ext4"}),
             free_fn=lambda _p: 100 * GIB, hostname=HOSTNAME, sleep=lambda _s: None, clock=FakeClock(),
             probe=ProbeScript({"/api/tags": ops.Probe(200, json.dumps({"models": [{"name": "nomic-embed-text:latest"}]}))}),
+            tls_probe=tls_probe,
             unit_path=self.tmp / "unit.service", journald_conf=self.tmp / "journald.conf",
+            tls_unit_path=self.tmp / "ollama-tls.service",
+        )
+
+    def install_tls_material(self, dep: nexus.NexusDeployment) -> None:
+        from eternal.common import ensure_dir
+
+        ensure_dir(dep.config_dir, mode=0o750, uid=0, gid=self.account.pw_gid)
+        ensure_dir(dep.proxy_dir, mode=0o750, uid=0, gid=self.proxy_account.pw_gid)
+        ca_file = dep.config_dir / "ollama-ca.pem"
+        server_file = dep.proxy_dir / "ollama-server.pem"
+        ca_file.write_bytes((REPO / "tests/fixtures/ollama-tls/ca.pem").read_bytes())
+        server_file.write_bytes((REPO / "tests/fixtures/ollama-tls/server.pem").read_bytes())
+        os.chown(ca_file, 0, self.account.pw_gid)
+        os.chmod(ca_file, 0o440)
+        os.chown(server_file, 0, self.proxy_account.pw_gid)
+        os.chmod(server_file, 0o640)
+
+    def test_ollama_tls_material_is_group_scoped(self) -> None:
+        dep = nexus.NexusDeployment(self.config, self.host)
+        self.install_tls_material(dep)
+        service_gid = self.account.pw_gid
+        proxy_gid = self.proxy_account.pw_gid
+        ca_file = dep.config_dir / "ollama-ca.pem"
+        server_file = dep.proxy_dir / "ollama-server.pem"
+
+        self.assertEqual(
+            subprocess.run(
+                ["setpriv", f"--reuid={self.account.pw_uid}", f"--regid={service_gid}", "--clear-groups", "cat", str(ca_file)],
+                capture_output=True,
+                check=False,
+            ).returncode,
+            0,
+        )
+        self.assertNotEqual(
+            subprocess.run(
+                ["setpriv", f"--reuid={self.account.pw_uid}", f"--regid={service_gid}", "--clear-groups", "cat", str(server_file)],
+                capture_output=True,
+                check=False,
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            subprocess.run(
+                ["setpriv", f"--reuid={self.proxy_account.pw_uid}", f"--regid={proxy_gid}", "--clear-groups", "cat", str(server_file)],
+                capture_output=True,
+                check=False,
+            ).returncode,
+            0,
         )
 
     def test_permission_model_with_real_service_user(self) -> None:
@@ -142,10 +233,38 @@ class NexusRootTests(TempDirTestCase):
         for path, mode, g in ((self.base, 0o755, 0), (dep.state_dir, 0o700, 0), (dep.backup_dir, 0o700, 0),
                               (dep.storage_parent, 0o755, 0), (dep.config_dir, 0o750, gid), (dep.secrets_dir, 0o750, gid)):
             ensure_dir(path, mode=mode, uid=0, gid=g)
+        self.install_tls_material(dep)
         # Clone without git metadata: root-owned tracked files plus the service-owned witness.
         dep.clone.mkdir()
         (dep.clone / "src.txt").write_text("approved\n")
         dep._finalize_clone(uid, 0, 0)  # noqa: SLF001
+        clone = dep.clone.stat()
+        self.assertEqual((clone.st_uid, clone.st_gid, clone.st_mode & 0o777), (0, gid, 0o750))
+        self.assertEqual(
+            subprocess.run(
+                ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "cat", str(dep.clone / "src.txt")],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout,
+            "approved\n",
+        )
+        nobody = pwd.getpwnam("nobody")
+        self.assertNotEqual(
+            subprocess.run(
+                [
+                    "setpriv",
+                    f"--reuid={nobody.pw_uid}",
+                    f"--regid={nobody.pw_gid}",
+                    "--clear-groups",
+                    "test",
+                    "-x",
+                    str(dep.clone),
+                ],
+                check=False,
+            ).returncode,
+            0,
+        )
         dep.tokens_add("laptop", TOKEN_HASH_A, None, None)
         self.assertEqual((dep.token_file.stat().st_uid, dep.token_file.stat().st_mode & 0o777), (uid, 0o600))
         dep._write_configs(dep.storage_dir())  # noqa: SLF001
@@ -165,6 +284,60 @@ class NexusRootTests(TempDirTestCase):
         # Expected remaining failures: no installed release and no Git metadata in this fixture.
         for failure in checks.failures:
             self.assertRegex(failure, r"release|\.git|git not found|object format|HEAD|status|forbidden keys|systemctl|excluded|/usr/bin/git")
+
+    def test_installed_release_is_readable_only_by_service_group(self) -> None:
+        from eternal.common import ensure_dir
+
+        dep = nexus.NexusDeployment(self.config, self.host)
+        uid, gid = self.account.pw_uid, self.account.pw_gid
+        ensure_dir(dep.base, mode=0o755, uid=0, gid=0)
+        ensure_dir(dep.state_dir, mode=0o700, uid=0, gid=0)
+        release = dep.lock["source"]["commit"]
+        admission_path = Path(dep.cfg["ETERNAL_ADMISSION_FILE"])
+        admission = json.loads(admission_path.read_text())
+        admission["artifact"]["approvedReleases"].append(release)
+        write_json(admission_path, admission)
+        dep.host.runner = NexusBuildRunner()
+
+        self.assertEqual(dep.install_release(), release)
+
+        installed = dep.release_dir(release)
+        root = installed.stat()
+        checksum = (installed / "ETERNAL_TREE.sha256").stat()
+        self.assertEqual((root.st_uid, root.st_gid, root.st_mode & 0o777), (0, gid, 0o750))
+        self.assertEqual((checksum.st_uid, checksum.st_gid, checksum.st_mode & 0o777), (0, gid, 0o440))
+        node = installed / "node" / "bin" / "node"
+        self.assertEqual(
+            subprocess.run(
+                ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "test", "-x", str(node)],
+                check=False,
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            subprocess.run(
+                ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "cat", str(installed / "ETERNAL_TREE.sha256")],
+                capture_output=True,
+                check=False,
+            ).returncode,
+            0,
+        )
+        nobody = pwd.getpwnam("nobody")
+        self.assertNotEqual(
+            subprocess.run(
+                [
+                    "setpriv",
+                    f"--reuid={nobody.pw_uid}",
+                    f"--regid={nobody.pw_gid}",
+                    "--clear-groups",
+                    "test",
+                    "-x",
+                    str(installed),
+                ],
+                check=False,
+            ).returncode,
+            0,
+        )
 
 
 if __name__ == "__main__":

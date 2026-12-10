@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import ssl
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -73,6 +74,23 @@ def http_probe(port: int, path: str, *, host_header: str | None = None, timeout:
         return Probe(None, "")
     finally:
         conn.close()
+
+
+def https_probe(port: int, path: str, *, ca_file: Path, timeout: float = 4.0) -> Probe:
+    """GET a verified HTTPS health route on IPv4 loopback."""
+    conn: http.client.HTTPSConnection | None = None
+    try:
+        context = ssl.create_default_context(cafile=str(ca_file))
+        conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=context)
+        conn.request("GET", path)
+        response = conn.getresponse()
+        body = response.read(512).decode("utf-8", "replace")
+        return Probe(response.status, body)
+    except (OSError, ssl.SSLError):
+        return Probe(None, "")
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def wait_until(

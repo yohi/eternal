@@ -17,6 +17,7 @@ import pwd
 import re
 import shutil
 import stat
+import ssl
 import time
 import tarfile
 import tempfile
@@ -49,12 +50,20 @@ from .common import (
 from .policy import POLICY_PATH, AdmissionContext, require_admission
 
 SERVICE = "nexus"
+SERVICE_TRAVERSAL_DIR_MODE = 0o750
+SERVICE_READONLY_FILE_MODE = 0o440
 DEPLOY_DIR = REPO_ROOT / "deployments" / SERVICE
 LOCK_FILE = DEPLOY_DIR / "artifact.lock.json"
 UNIT_TEMPLATE = DEPLOY_DIR / "eternal-nexus.service.in"
 BUILD_DOCKERFILE = DEPLOY_DIR / "build" / "Dockerfile"
 UNIT_NAME = "eternal-nexus.service"
 UNIT_PATH = Path("/etc/systemd/system") / UNIT_NAME
+TLS_PROXY_USER = "eternal-nexus-proxy"
+TLS_PROXY_UNIT_NAME = "eternal-nexus-ollama-tls.service"
+TLS_PROXY_UNIT_PATH = Path("/etc/systemd/system") / TLS_PROXY_UNIT_NAME
+TLS_PROXY_TEMPLATE = DEPLOY_DIR / "eternal-nexus-ollama-tls.service.in"
+TLS_PROXY_PORT = 11435
+OLLAMA_BACKEND_PORT = 11434
 JOURNALD_CONF = Path("/etc/systemd/journald@eternal-nexus.conf")
 REMOTE_TOOLS = frozenset(
     {
@@ -89,7 +98,7 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     "NX_LISTEN_PORT": KeySpec(required=False, default="9300", pattern=r"[0-9]{4,5}"),
     "NX_EXTERNAL_HOST": KeySpec(pattern=r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?"),
     "NX_OLLAMA_URL": KeySpec(
-        required=False, default="http://127.0.0.1:11434", pattern=r"http://(127\.0\.0\.1|localhost|\[::1\]):[0-9]{2,5}"
+        required=False, default="https://127.0.0.1:11435", pattern=r"https://127\.0\.0\.1:11435"
     ),
     "NX_EMBED_MODEL": KeySpec(required=False, default="nomic-embed-text", pattern=r"[A-Za-z0-9._:/-]+"),
     "NX_EMBED_DIMENSIONS": KeySpec(required=False, default="768", pattern=r"[0-9]{2,5}"),
@@ -118,7 +127,9 @@ class Host:
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
     probe: Callable[..., ops.Probe] = ops.http_probe
+    tls_probe: Callable[..., ops.Probe] = ops.https_probe
     unit_path: Path = UNIT_PATH
+    tls_unit_path: Path = TLS_PROXY_UNIT_PATH
     journald_conf: Path = JOURNALD_CONF
     root_uid: int = 0  # injectable only for fixture tests
 
@@ -202,6 +213,10 @@ class NexusDeployment:
         self.config_dir = self.base / "config"
         self.remote_config = self.config_dir / "remote-config.json"
         self.runtime_config = self.config_dir / "nexus-runtime.json"
+        self.ollama_ca = self.config_dir / "ollama-ca.pem"
+        self.proxy_dir = self.base / "proxy"
+        self.proxy_bundle = self.proxy_dir / "ollama-server.pem"
+        self.proxy_config = self.proxy_dir / "ollama-stunnel.conf"
         self.secrets_dir = self.base / "secrets"
         self.token_file = self.secrets_dir / "tokens.json"
         self.releases = self.base / "releases"
@@ -232,6 +247,12 @@ class NexusDeployment:
             return self.host.getpwnam(self.cfg["NX_SERVICE_USER"])
         except KeyError:
             raise EternalError("service user does not exist (create a dedicated system user first)") from None
+
+    def proxy_account(self) -> Any:
+        try:
+            return self.host.getpwnam(TLS_PROXY_USER)
+        except KeyError:
+            raise EternalError("dedicated Ollama TLS proxy user does not exist") from None
 
     def clone_owner(self) -> Any:
         try:
@@ -316,6 +337,7 @@ class NexusDeployment:
             "SERVICE_HOME": account.pw_dir,
             "RELEASE_DIR": str(self.release_dir(release)),
             "REMOTE_CONFIG": str(self.remote_config),
+            "OLLAMA_CA_FILE": str(self.ollama_ca),
             "STORAGE_DIR": str(storage or self.storage_dir()),
             "WITNESS_DIR": str(self.witness),
             "MEMORY_MAX": self.cfg["NX_MEMORY_MAX"],
@@ -333,6 +355,42 @@ class NexusDeployment:
             raise EternalError("unit must not define NEXUS_* variables")
         return text
 
+    def render_ollama_tls_config(self) -> str:
+        return (
+            "# Rendered by eternalctl. Fixed loopback-only TLS wrapper for Ollama.\n"
+            "foreground = yes\n"
+            "debug = notice\n"
+            "[ollama]\n"
+            f"accept = 127.0.0.1:{TLS_PROXY_PORT}\n"
+            f"connect = 127.0.0.1:{OLLAMA_BACKEND_PORT}\n"
+            f"cert = {self.proxy_bundle}\n"
+            "sslVersionMin = TLSv1.2\n"
+        )
+
+    def render_ollama_tls_unit(self) -> str:
+        account = self.proxy_account()
+        try:
+            group = grp.getgrgid(account.pw_gid).gr_name
+        except KeyError:
+            raise EternalError("Ollama TLS proxy primary group does not exist") from None
+        binary = self.host.runner.which("stunnel")
+        if binary is None:
+            raise EternalError("stunnel is required for the local Ollama TLS proxy")
+        values = {
+            "PROXY_USER": account.pw_name,
+            "PROXY_GROUP": group,
+            "STUNNEL_BINARY": binary,
+            "STUNNEL_CONFIG": str(self.proxy_config),
+        }
+        text = TLS_PROXY_TEMPLATE.read_text(encoding="utf-8")
+        for key, value in values.items():
+            if re.search(r"\s", value):
+                raise EternalError(f"TLS proxy unit value {key} must not contain whitespace")
+            text = text.replace(f"@{key}@", value)
+        if re.search(r"@[A-Z_]+@", text):
+            raise EternalError("TLS proxy unit template has unrendered placeholders")
+        return text
+
     def render_journald(self) -> str:
         return (
             "# Rendered by eternalctl: bounded private log namespace for eternal-nexus.\n"
@@ -346,7 +404,9 @@ class NexusDeployment:
 
     # ---- preflight -----------------------------------------------------
 
-    def preflight(self, *, release: str | None = None, storage: Path | None = None) -> Checks:
+    def preflight(
+        self, *, release: str | None = None, storage: Path | None = None, check_ollama: bool = True
+    ) -> Checks:
         checks = Checks()
         runner = self.host.runner
         release = release or self.cfg["NX_RELEASE"]
@@ -405,6 +465,7 @@ class NexusDeployment:
         # Configuration and token file.
         check_owner_mode(checks, self.config_dir, "config directory", uid=self.host.root_uid, gid=gid, mode=0o750)
         check_owner_mode(checks, self.secrets_dir, "secrets directory", uid=self.host.root_uid, gid=gid, mode=0o750)
+        self._check_ollama_tls(checks)
         tst = check_owner_mode(checks, self.token_file, "token file", uid=uid, mode=0o600, kind="file")
         if tst is not None:
             try:
@@ -443,7 +504,8 @@ class NexusDeployment:
         user = account.pw_name
         if runner.which("runuser") is None:
             checks.fail("runuser not found; service-user permissions cannot be verified")
-            self._check_ollama(checks)
+            if check_ollama:
+                self._check_ollama(checks)
             return checks
         for path, should_write in ((Path("/usr/bin"), False), (self.clone, False), (self.witness, True), (home, True)):
             res = runner.run(["runuser", "-u", user, "--", "test", "-w", str(path)], check=False)
@@ -458,9 +520,81 @@ class NexusDeployment:
             checks.require(res.returncode != 0, f"{probe} unreadable by service", f"{probe} is readable by the service user")
 
         # Local Ollama with the configured model, loopback only.
-        self._check_ollama(checks)
+        if check_ollama:
+            self._check_ollama(checks)
         checks.require(runner.which("systemctl") is not None, "systemctl present", "systemctl not found (systemd required)")
         return checks
+
+    def _check_ollama_tls(self, checks: Checks) -> None:
+        runner = self.host.runner
+        binary = runner.which("stunnel")
+        checks.require(binary is not None, "stunnel present", "stunnel not found (local Ollama TLS proxy required)")
+        try:
+            proxy = self.proxy_account()
+        except EternalError as exc:
+            checks.fail(str(exc))
+            return
+        service = self.service_account()
+        checks.require(
+            proxy.pw_uid not in (0, service.pw_uid),
+            "Ollama TLS proxy user is dedicated and non-root",
+            "Ollama TLS proxy user must be non-root and distinct from the Nexus service user",
+        )
+        check_owner_mode(
+            checks, self.proxy_dir, "Ollama TLS proxy directory", uid=self.host.root_uid, gid=proxy.pw_gid, mode=0o750
+        )
+        check_owner_mode(
+            checks,
+            self.ollama_ca,
+            "Ollama CA certificate",
+            uid=self.host.root_uid,
+            gid=service.pw_gid,
+            mode=0o440,
+            kind="file",
+        )
+        check_owner_mode(
+            checks,
+            self.proxy_bundle,
+            "Ollama proxy certificate bundle",
+            uid=self.host.root_uid,
+            gid=proxy.pw_gid,
+            mode=0o640,
+            kind="file",
+        )
+        try:
+            ssl.create_default_context(cafile=str(self.ollama_ca))
+        except (OSError, ssl.SSLError):
+            checks.fail("Ollama CA certificate is missing or invalid")
+        try:
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(certfile=str(self.proxy_bundle))
+        except (OSError, ssl.SSLError):
+            checks.fail("Ollama proxy certificate bundle is missing or invalid")
+
+        if runner.which("runuser") is not None:
+            ca_readable = runner.run(
+                ["runuser", "-u", service.pw_name, "--", "test", "-r", str(self.ollama_ca)], check=False
+            )
+            checks.require(
+                ca_readable.returncode == 0,
+                "Ollama CA certificate readable by Nexus",
+                "Ollama CA certificate is not readable by the Nexus service user",
+            )
+            key_readable = runner.run(
+                ["runuser", "-u", service.pw_name, "--", "test", "-r", str(self.proxy_bundle)], check=False
+            )
+            checks.require(
+                key_readable.returncode != 0,
+                "Ollama proxy key unreadable by Nexus",
+                "Ollama proxy certificate bundle is readable by the Nexus service user",
+            )
+            proxy_readable = runner.run(
+                ["runuser", "-u", proxy.pw_name, "--", "test", "-r", str(self.proxy_bundle)], check=False
+            )
+            checks.require(
+                proxy_readable.returncode == 0,
+                "Ollama proxy key readable by proxy",
+                "Ollama proxy certificate bundle is not readable by the proxy user",
+            )
 
     def _git(self, *args: str, check: bool = True) -> Any:
         return self.host.runner.run(["git", "-c", f"safe.directory={self.clone}", "-C", str(self.clone), *args], check=check)
@@ -507,7 +641,7 @@ class NexusDeployment:
     def _check_ollama(self, checks: Checks) -> None:
         url = self.cfg["NX_OLLAMA_URL"]
         port = int(url.rsplit(":", 1)[1])
-        probe = self.host.probe(port, "/api/tags")
+        probe = self.host.tls_probe(port, "/api/tags", ca_file=self.config_dir / "ollama-ca.pem")
         if probe.status != 200:
             checks.fail("local Ollama is not reachable on the configured loopback URL")
             return
@@ -528,6 +662,7 @@ class NexusDeployment:
     def install_release(self) -> str:
         self._require_root("install-release")
         release = self.lock["source"]["commit"]
+        service_gid = self.service_account().pw_gid
         self._admit("build", release=release)
         with self._op_lock():
             checks = Checks()
@@ -568,11 +703,13 @@ class NexusDeployment:
                         if not path.is_symlink():
                             mode = stat.S_IMODE(os.lstat(path).st_mode)
                             os.chmod(path, mode & ~0o222 if path.is_file() else (mode | 0o755) & ~0o022)
-                os.chown(staging, 0, 0)
-                os.chmod(staging, 0o755)  # noqa: S103 - root-owned, read-only to the service by design
+                os.chown(staging, 0, service_gid)
+                os.chmod(staging, SERVICE_TRAVERSAL_DIR_MODE)
                 digest = tree_digest(staging)
-                (staging / "ETERNAL_TREE.sha256").write_text(digest + "\n")
-                os.chmod(staging / "ETERNAL_TREE.sha256", 0o444)
+                checksum = staging / "ETERNAL_TREE.sha256"
+                checksum.write_text(digest + "\n")
+                os.chown(checksum, 0, service_gid)
+                os.chmod(checksum, SERVICE_READONLY_FILE_MODE)
                 os.rename(staging, target)
             except BaseException:
                 shutil.rmtree(staging, ignore_errors=True)
@@ -592,6 +729,7 @@ class NexusDeployment:
         commit = self.cfg["NX_APPROVED_COMMIT"]
         self._admit("install", commit=commit)
         account = self.service_account()
+        proxy = self.proxy_account()
         owner = self.clone_owner()
         with self._op_lock():
             ensure_dir(self.base, mode=0o755, uid=0, gid=0)
@@ -600,6 +738,7 @@ class NexusDeployment:
             ensure_dir(self.storage_parent, mode=0o755, uid=0, gid=0)
             ensure_dir(self.config_dir, mode=0o750, uid=0, gid=account.pw_gid)
             ensure_dir(self.secrets_dir, mode=0o750, uid=0, gid=account.pw_gid)
+            ensure_dir(self.proxy_dir, mode=0o750, uid=0, gid=proxy.pw_gid)
             if not self.clone.exists():
                 self.host.runner.run(["git", "clone", "-q", "--no-checkout", self.cfg["NX_REPOSITORY_URL"], str(self.clone)])
                 self._git("-c", "advice.detachedHead=false", "checkout", "-q", "--detach", commit)
@@ -610,6 +749,7 @@ class NexusDeployment:
             info("prepared; add token hashes with 'tokens add', then run 'preflight'")
 
     def _finalize_clone(self, service_uid: int, owner_uid: int, owner_gid: int) -> None:
+        service_gid = self.service_account().pw_gid
         exclude = self.clone / ".git" / "info" / "exclude"
         exclude.parent.mkdir(parents=True, exist_ok=True)
         lines = exclude.read_text().splitlines() if exclude.exists() else []
@@ -628,8 +768,8 @@ class NexusDeployment:
                 if not path.is_symlink():
                     mode = stat.S_IMODE(os.lstat(path).st_mode)
                     os.chmod(path, mode & ~0o022)
-        os.chown(self.clone, owner_uid, owner_gid)
-        os.chmod(self.clone, 0o755)  # noqa: S103 - operator-owned, read-only to the service by design
+        os.chown(self.clone, owner_uid, service_gid)
+        os.chmod(self.clone, SERVICE_TRAVERSAL_DIR_MODE)
         if self.witness.is_symlink():
             raise EternalError("witness path must not be a symlink")
         self.witness.mkdir(mode=0o700, exist_ok=True)
@@ -651,6 +791,16 @@ class NexusDeployment:
             mode=0o640,
             uid=0,
             gid=account.pw_gid,
+        )
+
+    def _write_ollama_tls_config(self) -> None:
+        proxy = self.proxy_account()
+        atomic_write(
+            self.proxy_config,
+            self.render_ollama_tls_config(),
+            mode=0o640,
+            uid=0,
+            gid=proxy.pw_gid,
         )
 
     def _ensure_storage(self, storage: Path) -> None:
@@ -695,11 +845,23 @@ class NexusDeployment:
         storage = self.storage_dir(release, commit)
         self._write_configs(storage)
         self._ensure_storage(storage)
-        self.preflight(release=release, storage=storage).raise_if_failed()
+        self.preflight(release=release, storage=storage, check_ollama=False).raise_if_failed()
         atomic_write(self.host.unit_path, self.render_unit(release, storage), mode=0o644, uid=0, gid=0)
+        atomic_write(self.host.tls_unit_path, self.render_ollama_tls_unit(), mode=0o644, uid=0, gid=0)
+        self._write_ollama_tls_config()
         atomic_write(self.host.journald_conf, self.render_journald(), mode=0o644, uid=0, gid=0)
         self._systemctl("daemon-reload")
-        self._systemctl("start", UNIT_NAME)
+        self._systemctl("start", TLS_PROXY_UNIT_NAME)
+        ollama_checks = Checks()
+        self._check_ollama(ollama_checks)
+        if ollama_checks.failures:
+            self._systemctl("stop", TLS_PROXY_UNIT_NAME, check=False)
+            ollama_checks.raise_if_failed()
+        try:
+            self._systemctl("start", UNIT_NAME)
+        except Exception:
+            self._systemctl("stop", TLS_PROXY_UNIT_NAME, check=False)
+            raise
         selection = {"release": release, "commit": commit}
         if data.get("current") != selection:
             data["previous"], data["current"] = data.get("current"), selection

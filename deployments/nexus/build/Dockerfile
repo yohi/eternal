@@ -22,7 +22,9 @@ RUN git init -q . \
     && test "$(git rev-parse HEAD)" = "$NEXUS_COMMIT" \
     && rm -rf .git
 ENV npm_config_audit=false npm_config_fund=false npm_config_update_notifier=false
-RUN npm ci \
+RUN npm ci --ignore-scripts \
+    && npm rebuild better-sqlite3 esbuild tree-sitter tree-sitter-c tree-sitter-c-sharp \
+      tree-sitter-cpp tree-sitter-go tree-sitter-java tree-sitter-python tree-sitter-rust \
     && npm run build \
     && npm prune --omit=dev \
     && test -x dist/bin/nexus.js

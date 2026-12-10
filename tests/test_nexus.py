@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from helpers import (
     GIB,
@@ -27,7 +28,7 @@ from helpers import (
 )
 
 from eternal import ops
-from eternal.common import AdmissionError, Checks, EternalError, Result
+from eternal.common import AdmissionError, Checks, EternalError, PreflightError, Result
 from eternal.nexus import Host, NexusDeployment, tree_digest, validate_token_doc
 
 RELEASE = "fc695323a1ad2e5dfe547d9dfeb1bd17f5d8a535"
@@ -72,9 +73,24 @@ class NexusFixture(TempDirTestCase):
         )
         self.accounts = {
             "eternal-nexus": fake_account("eternal-nexus", self.uid, self.gid, self.home),
+            "eternal-nexus-proxy": fake_account(
+                "eternal-nexus-proxy",
+                self.uid + 2,
+                self.gid,
+                self.tmp / "proxy-home",
+            ),
             "root": fake_account("root", self.uid + 1, self.gid, Path("/root")),
         }
         self.runner = FakeRunner()
+        self.runner.available.add("stunnel")
+        self.runner.on(
+            ("runuser",),
+            lambda argv: Result(
+                1
+                if argv[2] == "eternal-nexus" and argv[-1].endswith("/proxy/ollama-server.pem")
+                else 0
+            ),
+        )
         self.probe = ProbeScript(
             {
                 "/api/tags": ops.Probe(200, json.dumps({"models": [{"name": "nomic-embed-text:latest"}]})),
@@ -82,6 +98,12 @@ class NexusFixture(TempDirTestCase):
                 "/ready": ops.Probe(200, '{"status":"ready"}'),
             }
         )
+        self.tls_calls: list[tuple[int, str, Path]] = []
+
+        def tls_probe(port: int, path: str, *, ca_file: Path, timeout: float = 4.0) -> ops.Probe:
+            self.tls_calls.append((port, path, ca_file))
+            return self.probe(port, path, timeout=timeout)
+
         self.host = Host(
             runner=self.runner,
             mountinfo=write_mountinfo(self.tmp / "mountinfo", {"/": "ext4"}),
@@ -92,7 +114,9 @@ class NexusFixture(TempDirTestCase):
             sleep=lambda _s: None,
             clock=FakeClock(),
             probe=self.probe,
+            tls_probe=tls_probe,
             unit_path=self.tmp / "eternal-nexus.service",
+            tls_unit_path=self.tmp / "eternal-nexus-ollama-tls.service",
             journald_conf=self.tmp / "journald@eternal-nexus.conf",
             root_uid=self.uid,
         )
@@ -120,7 +144,7 @@ class RenderTests(NexusFixture):
     def test_runtime_config_is_local_ollama(self) -> None:
         emb = self.dep().render_runtime_config()["embedding"]
         self.assertEqual(emb["provider"], "ollama")
-        self.assertTrue(emb["baseUrl"].startswith("http://127.0.0.1:"))
+        self.assertEqual(emb["baseUrl"], "https://127.0.0.1:11435")
         self.assertEqual(emb["maxConcurrency"], 1)
 
     def test_unit_hardening(self) -> None:
@@ -147,6 +171,25 @@ class RenderTests(NexusFixture):
             rw.split("=", 1)[1].split(),
             [str(self.dep().storage_dir()), f"{self.base}/clone/.nexus", str(self.home)],
         )
+
+    def test_tls_proxy_configuration_and_units_are_loopback_only(self) -> None:
+        dep = self.dep()
+        proxy_config = dep.render_ollama_tls_config()
+        self.assertIn("accept = 127.0.0.1:11435", proxy_config)
+        self.assertIn("connect = 127.0.0.1:11434", proxy_config)
+        self.assertIn(f"cert = {self.base}/proxy/ollama-server.pem", proxy_config)
+        self.assertIn("sslVersionMin = TLSv1.2", proxy_config)
+
+        proxy_unit = dep.render_ollama_tls_unit()
+        self.assertIn("User=eternal-nexus-proxy", proxy_unit)
+        self.assertIn("IPAddressAllow=localhost", proxy_unit)
+        self.assertIn("PartOf=eternal-nexus.service", proxy_unit)
+        self.assertIn("Before=eternal-nexus.service", proxy_unit)
+
+        nexus_unit = dep.render_unit()
+        self.assertIn("BindsTo=eternal-nexus-ollama-tls.service", nexus_unit)
+        self.assertIn("After=eternal-nexus-ollama-tls.service", nexus_unit)
+        self.assertIn(f"Environment=NODE_EXTRA_CA_CERTS={self.base}/config/ollama-ca.pem", nexus_unit)
 
     @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze not available")
     def test_unit_passes_systemd_analyze(self) -> None:
@@ -197,6 +240,15 @@ class ConfigTests(NexusFixture):
         with self.assertRaises(EternalError):
             self.dep()
 
+    def test_only_tls_proxy_endpoint_is_accepted(self) -> None:
+        self.assertEqual(self.dep().cfg["NX_OLLAMA_URL"], "https://127.0.0.1:11435")
+        for url in ("http://127.0.0.1:11435", "https://localhost:11435", "https://127.0.0.1:11434"):
+            with self.subTest(url=url):
+                self.config.write_text(self.config.read_text() + f"NX_OLLAMA_URL={url}\n")
+                with self.assertRaises(EternalError):
+                    self.dep()
+                self.config.write_text(self.config.read_text().split("NX_OLLAMA_URL=", 1)[0])
+
     def test_limits_cannot_raise_defaults(self) -> None:
         self.config.write_text(self.config.read_text() + "NX_MAX_RESULTS=500\n")
         with self.assertRaises(EternalError):
@@ -235,6 +287,22 @@ class TokenTests(NexusFixture):
 
 
 class PreflightTests(NexusFixture):
+    def install_tls_material(self) -> NexusDeployment:
+        dep = self.dep()
+        dep.config_dir.mkdir()
+        dep.proxy_dir.mkdir()
+        os.chmod(dep.config_dir, 0o750)
+        os.chmod(dep.proxy_dir, 0o750)
+        (dep.config_dir / "ollama-ca.pem").write_bytes(
+            (REPO / "tests/fixtures/ollama-tls/ca.pem").read_bytes()
+        )
+        (dep.proxy_dir / "ollama-server.pem").write_bytes(
+            (REPO / "tests/fixtures/ollama-tls/server.pem").read_bytes()
+        )
+        os.chmod(dep.config_dir / "ollama-ca.pem", 0o440)
+        os.chmod(dep.proxy_dir / "ollama-server.pem", 0o640)
+        return dep
+
     def test_requires_root(self) -> None:
         self.host.euid = lambda: 1000
         checks = self.dep().preflight()
@@ -250,10 +318,132 @@ class PreflightTests(NexusFixture):
         checks = Checks()
         self.dep()._check_ollama(checks)  # noqa: SLF001
         self.assertTrue(checks.failures)
+        self.assertEqual(self.tls_calls[-1], (11435, "/api/tags", self.base / "config" / "ollama-ca.pem"))
         self.probe.responses["/api/tags"] = ops.Probe(200, json.dumps({"models": [{"name": "other"}]}))
         checks = Checks()
         self.dep()._check_ollama(checks)  # noqa: SLF001
         self.assertTrue(any("embedding model" in f for f in checks.failures))
+
+    def test_tls_material_must_be_valid_and_restricted(self) -> None:
+        dep = self.install_tls_material()
+        checks = Checks()
+        dep._check_ollama_tls(checks)  # noqa: SLF001
+        self.assertEqual(checks.failures, [])
+
+        ca_file = dep.config_dir / "ollama-ca.pem"
+        os.chmod(ca_file, 0o640)
+        ca_file.write_text("not a certificate\n")
+        checks = Checks()
+        dep._check_ollama_tls(checks)  # noqa: SLF001
+        self.assertTrue(any("CA certificate" in failure for failure in checks.failures))
+
+    def test_tls_proxy_key_rejects_permissive_mode(self) -> None:
+        dep = self.install_tls_material()
+        os.chmod(dep.proxy_bundle, 0o644)
+        checks = Checks()
+        dep._check_ollama_tls(checks)  # noqa: SLF001
+        self.assertTrue(any("Ollama proxy certificate bundle" in failure for failure in checks.failures))
+
+    def test_tls_preflight_rejects_missing_stunnel_and_proxy_identity(self) -> None:
+        dep = self.install_tls_material()
+        self.runner.available.discard("stunnel")
+        checks = Checks()
+        dep._check_ollama_tls(checks)  # noqa: SLF001
+        self.assertTrue(any("stunnel" in failure for failure in checks.failures))
+
+        self.runner.available.add("stunnel")
+        self.accounts.pop("eternal-nexus-proxy")
+        checks = Checks()
+        dep._check_ollama_tls(checks)  # noqa: SLF001
+        self.assertTrue(any("proxy user" in failure for failure in checks.failures))
+
+    def test_preflight_never_installs_packages_or_starts_services(self) -> None:
+        dep = self.install_tls_material()
+
+        dep.preflight(check_ollama=False)
+
+        self.assertFalse(any(argv[0] in {"apt", "apt-get", "dnf", "yum"} for argv in self.runner.argvs()))
+        self.assertFalse(any(argv[:2] == ["systemctl", "start"] for argv in self.runner.argvs()))
+
+    def test_start_probes_after_starting_proxy_and_cleans_up_on_probe_failure(self) -> None:
+        dep = self.dep()
+        events: list[str] = []
+        dep._write_configs = mock.Mock()  # noqa: SLF001
+        dep._ensure_storage = mock.Mock()  # noqa: SLF001
+        dep.preflight = mock.Mock(return_value=Checks())
+        dep.wait_ready = mock.Mock()
+
+        def successful_probe(port: int, path: str, *, ca_file: Path, timeout: float = 4.0) -> ops.Probe:
+            self.assertEqual((port, path, ca_file, timeout), (11435, "/api/tags", dep.config_dir / "ollama-ca.pem", 4.0))
+            events.append("probe")
+            return ops.Probe(200, '{"models":[{"name":"nomic-embed-text:latest"}]}')
+
+        dep.host.tls_probe = successful_probe
+
+        def run(argv: list[str]) -> Result:
+            if argv[:2] == ["systemctl", "start"]:
+                events.append(f"start:{argv[2]}")
+            elif argv[:2] == ["systemctl", "stop"]:
+                events.append(f"stop:{argv[2]}")
+            return Result(0)
+
+        self.runner.on(("systemctl",), run)
+        with mock.patch("eternal.nexus.atomic_write"):
+            dep._start_locked({}, RELEASE, COMMIT)  # noqa: SLF001
+        self.assertEqual(events[:2], ["start:eternal-nexus-ollama-tls.service", "probe"])
+        self.assertEqual(events[2], "start:eternal-nexus.service")
+        dep.preflight.assert_called_once_with(release=RELEASE, storage=dep.storage_dir(RELEASE), check_ollama=False)
+
+        events.clear()
+
+        def failed_probe(port: int, path: str, *, ca_file: Path, timeout: float = 4.0) -> ops.Probe:
+            self.assertEqual((port, path, ca_file, timeout), (11435, "/api/tags", dep.config_dir / "ollama-ca.pem", 4.0))
+            events.append("probe")
+            return ops.Probe(None, "")
+
+        dep.host.tls_probe = failed_probe
+        with self.assertRaises(PreflightError):
+            with mock.patch("eternal.nexus.atomic_write"):
+                dep._start_locked({}, RELEASE, COMMIT)  # noqa: SLF001
+        self.assertEqual(events, ["start:eternal-nexus-ollama-tls.service", "probe", "stop:eternal-nexus-ollama-tls.service"])
+
+    def test_start_cleans_up_proxy_if_nexus_unit_fails_to_start(self) -> None:
+        dep = self.dep()
+        events: list[str] = []
+        dep._write_configs = mock.Mock()  # noqa: SLF001
+        dep._ensure_storage = mock.Mock()  # noqa: SLF001
+        dep.preflight = mock.Mock(return_value=Checks())
+        dep.wait_ready = mock.Mock()
+
+        def successful_probe(port: int, path: str, *, ca_file: Path, timeout: float = 4.0) -> ops.Probe:
+            events.append("probe")
+            return ops.Probe(200, '{"models":[{"name":"nomic-embed-text:latest"}]}')
+
+        dep.host.tls_probe = successful_probe
+
+        def run(argv: list[str]) -> Result:
+            if argv[:2] == ["systemctl", "start"]:
+                events.append(f"start:{argv[2]}")
+                if argv[2] == "eternal-nexus.service":
+                    raise EternalError("Nexus unit failed to start")
+            elif argv[:2] == ["systemctl", "stop"]:
+                events.append(f"stop:{argv[2]}")
+            return Result(0)
+
+        self.runner.on(("systemctl",), run)
+        with self.assertRaisesRegex(EternalError, "failed to start"):
+            with mock.patch("eternal.nexus.atomic_write"):
+                dep._start_locked({}, RELEASE, COMMIT)  # noqa: SLF001
+
+        self.assertEqual(
+            events,
+            [
+                "start:eternal-nexus-ollama-tls.service",
+                "probe",
+                "start:eternal-nexus.service",
+                "stop:eternal-nexus-ollama-tls.service",
+            ],
+        )
 
     def test_storage_binding_mismatch(self) -> None:
         dep = self.dep()
