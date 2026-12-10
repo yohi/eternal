@@ -8,11 +8,11 @@ missing approval denies the action.
 
 from __future__ import annotations
 
-import math
 import re
 import socket
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -67,7 +67,7 @@ def parse_policy_yaml(text: str) -> dict[str, Any]:
     indentation. Lists, anchors, flow style and multi-line scalars are refused.
     """
     root: dict[str, Any] = {}
-    stack: list[tuple[int, dict[str, Any]]] = [(-1, root)]
+    stack: list[tuple[int, dict[str, Any]]] = [(-2, root)]
     for lineno, raw in enumerate(text.splitlines(), start=1):
         stripped = raw.split("#", 1)[0].rstrip()
         if not stripped.strip():
@@ -82,6 +82,8 @@ def parse_policy_yaml(text: str) -> dict[str, Any]:
             stack.pop()
         if not stack:
             raise EternalError(f"cost policy line {lineno}: bad indentation")
+        if indent != stack[-1][0] + 2:
+            raise EternalError(f"cost policy line {lineno}: indentation must be two spaces below its parent")
         parent = stack[-1][1]
         key = match.group("key")
         if key in parent:
@@ -106,7 +108,7 @@ def _scalar(value: str) -> Any:
     if _SCALAR_INT.match(value):
         return int(value)
     if _SCALAR_FLOAT.match(value):
-        return float(value)
+        return Decimal(value)
     return value
 
 
@@ -182,6 +184,8 @@ def evaluate_admission(
     actions = decision.get("actions")
     if not isinstance(actions, list) or ctx.action not in actions:
         failures.append(f"action '{ctx.action}' is not approved by the Owner")
+    elif any(not isinstance(action, str) for action in actions):
+        failures.append("Owner decision actions must contain only strings")
     elif not set(actions) <= MUTATING_ACTIONS:
         failures.append("Owner decision lists unknown actions")
 
@@ -258,14 +262,14 @@ def _required_dependency_ids(ctx: AdmissionContext) -> frozenset[str]:
     return frozenset(required)
 
 
-def _finite_nonnegative(value: Any) -> float | None:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
+def _finite_nonnegative(value: Any) -> Decimal | None:
+    if not isinstance(value, (int, float, Decimal)) or isinstance(value, bool):
         return None
     try:
-        number = float(value)
-    except OverflowError:
+        number = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError):
         return None
-    return number if math.isfinite(number) and number >= 0 else None
+    return number if number.is_finite() and number >= 0 else None
 
 
 def _evaluate_dependencies(
@@ -297,12 +301,12 @@ def _evaluate_dependencies(
     for dep_id in sorted(required_set - provided.keys()):
         failures.append(f"required dependency '{dep_id}' is missing")
 
-    total = 0.0
+    total = Decimal("0")
     for dep_id in sorted(required_set & provided.keys()):
         dep = provided[dep_id]
         label = f"dependency '{dep_id}'"
         billing = dep.get("billing")
-        if billing not in ACCEPTED_BILLING:
+        if not isinstance(billing, str) or billing not in ACCEPTED_BILLING:
             failures.append(f"{label} billing is '{billing}'; unknown or variable billing is denied")
             continue
         evidence = dep.get("evidence")
@@ -336,12 +340,12 @@ def _evaluate_dependencies(
             if dep.get("ownerApproved") is not True:
                 failures.append(f"{label} fixed subscription is not Owner-approved")
             total += monthly
-            if not math.isfinite(total):
+            if not total.is_finite():
                 failures.append("fixed subscriptions total is not finite")
     budget = _finite_nonnegative(policy.get("fixed_monthly_budget_usd"))
     if budget is None:
         failures.append("fixed monthly budget is invalid")
-    elif math.isfinite(total) and total > budget:
+    elif total.is_finite() and total > budget:
         failures.append(f"fixed subscriptions total {total:.2f} USD exceeds the {budget:.2f} USD budget")
     return failures
 

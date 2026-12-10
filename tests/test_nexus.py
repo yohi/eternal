@@ -199,16 +199,22 @@ class RenderTests(NexusFixture):
         node.write_text("#!/bin/sh\n")
         node.chmod(0o755)
         unit = self.tmp / "eternal-nexus.service"
+        proxy_unit = self.tmp / "eternal-nexus-ollama-tls.service"
         # Use the existing test user so verification resolves the account.
-        unit.write_text(self.dep().render_unit().replace("User=eternal-nexus", f"User={__import__('getpass').getuser()}"))
+        user = __import__("getpass").getuser()
+        dep = self.dep()
+        unit.write_text(dep.render_unit().replace("User=eternal-nexus", f"User={user}"))
+        proxy_text = dep.render_ollama_tls_unit().replace("User=eternal-nexus-proxy", f"User={user}")
+        if shutil.which("stunnel") is None and shutil.which("true") is not None:
+            proxy_text = proxy_text.replace("/usr/bin/stunnel", shutil.which("true"))
+        proxy_unit.write_text(proxy_text)
         proc = subprocess.run(
-            ["systemd-analyze", "verify", "--man=no", str(unit)], capture_output=True, text=True, check=False
+            ["systemd-analyze", "verify", "--man=no", str(proxy_unit), str(unit)],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-        relevant = [
-            line for line in proc.stderr.splitlines()
-            if "eternal-nexus.service" in line and "Failed to" not in line and "dbus" not in line.lower()
-        ]
-        self.assertEqual(relevant, [], proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_journald_retention(self) -> None:
         conf = self.dep().render_journald()
@@ -219,6 +225,11 @@ class RenderTests(NexusFixture):
 class ConfigTests(NexusFixture):
     def mutate(self, old: str, new: str) -> None:
         self.config.write_text(self.config.read_text().replace(old, new))
+
+    def test_base_directory_hidden_by_systemd_is_refused(self) -> None:
+        self.mutate(f"NX_BASE_DIR={self.base}", "NX_BASE_DIR=/etc/eternal/nexus")
+        with self.assertRaisesRegex(EternalError, "systemd-hidden"):
+            self.dep()
 
     def test_nexus_prefixed_key_refused(self) -> None:
         self.config.write_text(self.config.read_text() + "NEXUS_EMBEDDING_PROVIDER=bedrock\n")
@@ -270,6 +281,11 @@ class TokenTests(NexusFixture):
             with self.subTest(bad=bad):
                 self.assertTrue(validate_token_doc(bad, WORKSPACE))
 
+    def test_unhashable_token_fields_are_validation_errors(self) -> None:
+        for override in ({"tools": [[]]}, {"id": []}, {"sha256": {}}):
+            with self.subTest(override=override):
+                self.assertTrue(validate_token_doc(token_doc(**override), WORKSPACE))
+
     def test_add_remove_atomic(self) -> None:
         dep = self.dep()
         dep.secrets_dir.mkdir()
@@ -313,6 +329,15 @@ class PreflightTests(NexusFixture):
         for needle in ("release directory does not exist", "clone does not exist", "token file does not exist"):
             self.assertTrue(any(needle in f for f in checks.failures), (needle, checks.failures))
 
+    def test_preflight_reports_non_object_storage_binding(self) -> None:
+        dep = self.dep()
+        storage = dep.storage_dir()
+        dep.storage_parent.mkdir()
+        storage.mkdir(mode=0o700)
+        (storage / "remote-binding.json").write_text("[]")
+        checks = dep.preflight()
+        self.assertTrue(any("storage is bound" in failure for failure in checks.failures))
+
     def test_ollama_and_model(self) -> None:
         self.probe.responses["/api/tags"] = ops.Probe(None, "")
         checks = Checks()
@@ -323,6 +348,12 @@ class PreflightTests(NexusFixture):
         checks = Checks()
         self.dep()._check_ollama(checks)  # noqa: SLF001
         self.assertTrue(any("embedding model" in f for f in checks.failures))
+
+    def test_ollama_reports_oversized_model_list(self) -> None:
+        self.probe.responses["/api/tags"] = ops.Probe(200, "", error="response exceeds 64 KiB")
+        checks = Checks()
+        self.dep()._check_ollama(checks)  # noqa: SLF001
+        self.assertTrue(any("response exceeds 64 KiB" in failure for failure in checks.failures))
 
     def test_tls_material_must_be_valid_and_restricted(self) -> None:
         dep = self.install_tls_material()
@@ -407,6 +438,43 @@ class PreflightTests(NexusFixture):
                 dep._start_locked({}, RELEASE, COMMIT)  # noqa: SLF001
         self.assertEqual(events, ["start:eternal-nexus-ollama-tls.service", "probe", "stop:eternal-nexus-ollama-tls.service"])
 
+    def test_start_stops_proxy_after_probe_exception(self) -> None:
+        dep = self.dep()
+        events: list[str] = []
+        dep._write_configs = mock.Mock()  # noqa: SLF001
+        dep._ensure_storage = mock.Mock()  # noqa: SLF001
+        dep.preflight = mock.Mock(return_value=Checks())
+        dep.host.tls_probe = mock.Mock(side_effect=RuntimeError("probe exploded"))
+
+        def run(argv: list[str]) -> Result:
+            if argv[:2] in (["systemctl", "start"], ["systemctl", "stop"]):
+                events.append(f"{argv[1]}:{argv[2]}")
+            return Result(0)
+
+        self.runner.on(("systemctl",), run)
+        with self.assertRaisesRegex(RuntimeError, "probe exploded"):
+            with mock.patch("eternal.nexus.atomic_write"):
+                dep._start_locked({}, RELEASE, COMMIT)  # noqa: SLF001
+        self.assertEqual(events, ["start:eternal-nexus-ollama-tls.service", "stop:eternal-nexus-ollama-tls.service"])
+
+    def test_start_reports_probe_and_proxy_stop_failures(self) -> None:
+        dep = self.dep()
+        dep._write_configs = mock.Mock()  # noqa: SLF001
+        dep._ensure_storage = mock.Mock()  # noqa: SLF001
+        dep.preflight = mock.Mock(return_value=Checks())
+        dep.host.tls_probe = mock.Mock(side_effect=RuntimeError("probe exploded"))
+
+        def run(argv: list[str]) -> Result:
+            if argv[:2] == ["systemctl", "stop"]:
+                return Result(1, "", "stop failed")
+            return Result(0)
+
+        self.runner.on(("systemctl",), run)
+        with self.assertRaisesRegex(EternalError, "probe exploded.*stop"):
+            with mock.patch("eternal.nexus.atomic_write"):
+                dep._start_locked({}, RELEASE, COMMIT)  # noqa: SLF001
+
+
     def test_start_cleans_up_proxy_if_nexus_unit_fails_to_start(self) -> None:
         dep = self.dep()
         events: list[str] = []
@@ -486,6 +554,16 @@ class PreflightTests(NexusFixture):
         checks = dep.preflight()
         self.assertTrue(any("tree digest mismatch" in f for f in checks.failures))
 
+    def test_preflight_reports_non_object_buildinfo(self) -> None:
+        dep = self.dep()
+        rel = dep.release_dir()
+        (rel / "node" / "bin").mkdir(parents=True)
+        (rel / "node" / "bin" / "node").write_text("bin")
+        (rel / "ETERNAL_BUILDINFO.json").write_text("[]")
+        (rel / "ETERNAL_TREE.sha256").write_text(tree_digest(rel) + "\n")
+        checks = dep.preflight()
+        self.assertTrue(any("release build commit does not match" in failure for failure in checks.failures))
+
 
 class OllamaValidationTests(NexusFixture):
     def check_model_listing(self, body: str) -> list[str]:
@@ -534,7 +612,14 @@ class CloneTests(NexusFixture):
         return head.stdout.strip()
 
     def clone_failures(self, commit: str) -> list[str]:
-        self.config.write_text(self.config.read_text().replace(COMMIT, commit))
+        lines = self.config.read_text().splitlines()
+        self.config.write_text(
+            "\n".join(
+                f"NX_APPROVED_COMMIT={commit}" if line.startswith("NX_APPROVED_COMMIT=") else line
+                for line in lines
+            )
+            + "\n"
+        )
         dep = NexusDeployment(self.config, Host(**{**self.host.__dict__, "runner": __import__("eternal.common").common.Runner()}))
         checks = Checks()
         dep._check_clone(checks, service_uid=self.uid, owner_uid=self.uid)  # noqa: SLF001
@@ -549,11 +634,14 @@ class CloneTests(NexusFixture):
         head = self.make_clone()
         self.assertTrue(any("not the approved commit" in f for f in self.clone_failures("2" * 40)))
         (self.base / "clone" / "untracked.txt").write_text("x")
-        self.assertTrue(any("not clean" in f for f in self.clone_failures(head)))
+        dirty_failures = self.clone_failures(head)
+        self.assertTrue(any("not clean" in f for f in dirty_failures))
+        self.assertFalse(any("not the approved commit" in f for f in dirty_failures))
         (self.base / "clone" / "untracked.txt").unlink()
         (self.base / "clone" / ".git" / "info" / "exclude").write_text("")
         failures = self.clone_failures(head)
         self.assertTrue(any(".nexus/ is not excluded" in f for f in failures))
+        self.assertFalse(any("not the approved commit" in f for f in failures))
 
     def test_forbidden_local_git_config(self) -> None:
         head = self.make_clone()
@@ -742,6 +830,17 @@ class LifecycleTests(NexusFixture):
 
 
 class BackupRestoreTests(NexusFixture):
+    def test_restore_rejects_existing_public_target_directory(self) -> None:
+        dep = self.dep()
+        for path, mode in ((dep.backup_dir, 0o700), (dep.state_dir, 0o700), (dep.config_dir, 0o750)):
+            path.mkdir()
+            os.chmod(path, mode)
+        archive = dep.backup()
+        target = self.tmp / "public-restore"
+        target.mkdir(mode=0o755)
+        with self.assertRaisesRegex(EternalError, "restore target"):
+            dep.restore(archive, target)
+
     def test_backup_and_isolated_restore(self) -> None:
         dep = self.dep()
         for path, mode in ((dep.backup_dir, 0o700), (dep.state_dir, 0o700), (dep.config_dir, 0o750)):
@@ -767,6 +866,38 @@ class DigestTests(TempDirTestCase):
         second = tree_digest(self.tmp)
         (self.tmp / "a").write_text("2")
         self.assertEqual(len({first, second, tree_digest(self.tmp)}), 3)
+
+
+class ReleaseInstallTests(NexusFixture):
+    def test_install_repairs_missing_record_for_valid_existing_release(self) -> None:
+        dep = self.dep()
+        dep._admit = mock.Mock()  # noqa: SLF001
+        target = dep.release_dir()
+        (target / "node" / "bin").mkdir(parents=True)
+        (target / "node" / "bin" / "node").write_text("bin")
+        (target / "ETERNAL_BUILDINFO.json").write_text(json.dumps({"commit": RELEASE, "node": "fixture-node"}))
+        digest = tree_digest(target)
+        (target / "ETERNAL_TREE.sha256").write_text(digest + "\n")
+
+        result = dep.install_release()
+
+        self.assertEqual(result, RELEASE)
+        self.assertEqual(dep.state.load()["artifacts"][RELEASE]["treeDigest"], digest)
+        self.assertEqual(self.runner.find("docker", "build"), [])
+
+    def test_install_rejects_non_object_buildinfo(self) -> None:
+        dep = self.dep()
+        dep._admit = mock.Mock()  # noqa: SLF001
+
+        def build(argv: list[str]) -> Result:
+            staging = Path(argv[argv.index("--output") + 1].split("dest=", 1)[1])
+            (staging / "ETERNAL_BUILDINFO.json").write_text("[]")
+            return Result(0)
+
+        self.runner.on(("docker", "build"), build)
+        with self.assertRaisesRegex(EternalError, "build metadata"):
+            with mock.patch("eternal.nexus.ensure_dir", side_effect=lambda path, **_kwargs: path.mkdir(exist_ok=True)):
+                dep.install_release()
 
 
 if __name__ == "__main__":

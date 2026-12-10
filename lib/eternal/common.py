@@ -14,6 +14,7 @@ import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -51,16 +52,20 @@ class AdmissionError(EternalError):
     exit_code = 4
 
 
+class AtomicWriteDurabilityError(EternalError):
+    """The destination was replaced, but directory-entry durability is unknown."""
+
+
 def is_full_sha1(value: str) -> bool:
-    return bool(_FULL_SHA1.match(value))
+    return bool(_FULL_SHA1.fullmatch(value))
 
 
 def is_sha256_hex(value: str) -> bool:
-    return bool(_SHA256_HEX.match(value))
+    return bool(_SHA256_HEX.fullmatch(value))
 
 
 def is_image_id(value: str) -> bool:
-    return bool(_IMAGE_ID.match(value))
+    return bool(_IMAGE_ID.fullmatch(value))
 
 
 def info(message: str) -> None:
@@ -142,6 +147,8 @@ def parse_env_file(path: Path, schema: Mapping[str, KeySpec]) -> dict[str, str]:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         raise EternalError(f"configuration file not found: {path}") from None
+    except UnicodeDecodeError:
+        raise EternalError(f"configuration file unreadable: {path}") from None
     except OSError:
         raise EternalError(f"configuration file unreadable: {path}") from None
     values: dict[str, str] = {}
@@ -187,10 +194,10 @@ def parse_env_file(path: Path, schema: Mapping[str, KeySpec]) -> dict[str, str]:
 
 def load_json(path: Path, what: str) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)
     except FileNotFoundError:
         raise EternalError(f"{what} not found: {path}") from None
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         raise EternalError(f"{what} is unreadable or not valid JSON: {path}") from None
 
 
@@ -228,9 +235,19 @@ def atomic_write(
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        os.fsync(dir_fd)
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as error:
+        raise AtomicWriteDurabilityError(
+            f"file replaced but durability is unconfirmed: {path}"
+        ) from error
+    try:
+        try:
+            os.fsync(dir_fd)
+        except OSError as error:
+            raise AtomicWriteDurabilityError(
+                f"file replaced but durability is unconfirmed: {path}"
+            ) from error
     finally:
         os.close(dir_fd)
 

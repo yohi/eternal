@@ -170,7 +170,12 @@ def validate_token_doc(doc: Any, workspace_id: str) -> list[str]:
             errors.append(f"{label} must be scoped to exactly the deployed workspace")
         if "tools" in tok:
             tools = tok["tools"]
-            if not (isinstance(tools, list) and tools and set(tools) <= REMOTE_TOOLS):
+            if not (
+                isinstance(tools, list)
+                and tools
+                and all(isinstance(tool, str) for tool in tools)
+                and set(tools) <= REMOTE_TOOLS
+            ):
                 errors.append(f"{label} tools must be a non-empty subset of the read-only allowlist")
         if "notAfter" in tok:
             try:
@@ -179,10 +184,15 @@ def validate_token_doc(doc: Any, workspace_id: str) -> list[str]:
                     raise ValueError
             except ValueError:
                 errors.append(f"{label} notAfter must be ISO 8601 with a timezone")
-        if tok.get("id") in ids or tok.get("sha256") in hashes:
-            errors.append(f"{label} duplicates an id or hash")
-        ids.add(tok.get("id"))
-        hashes.add(tok.get("sha256"))
+        token_id, token_hash = tok.get("id"), tok.get("sha256")
+        if isinstance(token_id, str):
+            if token_id in ids:
+                errors.append(f"{label} duplicates an id or hash")
+            ids.add(token_id)
+        if isinstance(token_hash, str):
+            if token_hash in hashes:
+                errors.append(f"{label} duplicates an id or hash")
+            hashes.add(token_hash)
     return errors
 
 
@@ -240,6 +250,8 @@ class NexusDeployment:
             errors.append("NX_LISTEN_PORT must be 1024-65535")
         if ops.path_inside(self.base, REPO_ROOT):
             errors.append("NX_BASE_DIR must be outside the Git working tree")
+        if ops.path_inside(self.base, Path("/etc/eternal")):
+            errors.append("NX_BASE_DIR must not be inside systemd-hidden /etc/eternal")
         if self.cfg["NX_SERVICE_USER"] == self.cfg["NX_CLONE_OWNER"]:
             errors.append("NX_CLONE_OWNER must differ from NX_SERVICE_USER")
         if not 1 <= int(self.cfg["NX_MAX_TOP_K"]) <= 50 or not 1 <= int(self.cfg["NX_MAX_RESULTS"]) <= 200:
@@ -469,7 +481,8 @@ class NexusDeployment:
             )
             buildinfo = rel / "ETERNAL_BUILDINFO.json"
             try:
-                commit = json.loads(buildinfo.read_text()).get("commit")
+                info_doc = json.loads(buildinfo.read_text())
+                commit = info_doc.get("commit") if isinstance(info_doc, dict) else None
             except (OSError, json.JSONDecodeError):
                 commit = None
             checks.require(commit == release, "release build commit matches", "release build commit does not match NX_RELEASE")
@@ -505,7 +518,8 @@ class NexusDeployment:
                 except (OSError, json.JSONDecodeError):
                     bound = {}
                 checks.require(
-                    bound.get("workspaceId") == self.cfg["NX_WORKSPACE_ID"]
+                    isinstance(bound, dict)
+                    and bound.get("workspaceId") == self.cfg["NX_WORKSPACE_ID"]
                     and bound.get("approvedCommit") == self.cfg["NX_APPROVED_COMMIT"],
                     "storage binding matches workspace and approved commit",
                     "storage is bound to another workspace/commit (use a fresh storage root)",
@@ -680,6 +694,9 @@ class NexusDeployment:
         url = self.cfg["NX_OLLAMA_URL"]
         port = int(url.rsplit(":", 1)[1])
         probe = self.host.tls_probe(port, "/api/tags", ca_file=self.config_dir / "ollama-ca.pem")
+        if probe.error is not None:
+            checks.fail(f"local Ollama /api/tags probe failed: {probe.error}")
+            return
         if probe.status != 200:
             checks.fail("local Ollama is not reachable on the configured loopback URL")
             return
@@ -704,6 +721,34 @@ class NexusDeployment:
 
     # ---- release build / install --------------------------------------
 
+    def _recover_release_record(self, target: Path, release: str) -> str:
+        if target.is_symlink() or not target.is_dir():
+            raise EternalError("existing release target is not a real directory; refusing to overwrite")
+        try:
+            info_doc = json.loads((target / "ETERNAL_BUILDINFO.json").read_text())
+            recorded_digest = (target / "ETERNAL_TREE.sha256").read_text().strip()
+            digest = tree_digest(target)
+        except (OSError, json.JSONDecodeError):
+            raise EternalError("existing release artifact cannot be verified; refusing to overwrite") from None
+        if not isinstance(info_doc, dict) or info_doc.get("commit") != release:
+            raise EternalError("existing release build commit does not match the pinned commit")
+        if not recorded_digest or recorded_digest != digest or not (target / "node" / "bin" / "node").is_file():
+            raise EternalError("existing release tree digest mismatch or missing; refusing to repair its state record")
+        data = self.state.load()
+        artifacts = data.get("artifacts")
+        if not isinstance(artifacts, dict):
+            raise EternalError("state artifact records are invalid; refusing to repair release state")
+        existing = artifacts.get(release)
+        if existing is not None:
+            if isinstance(existing, dict) and existing.get("treeDigest") == digest:
+                raise EternalError("release already installed (releases are immutable; never overwritten)")
+            raise EternalError("existing release state record does not match the verified artifact")
+        artifacts[release] = {"treeDigest": digest, "node": info_doc.get("node"), "installedAt": ops.utc_iso()}
+        self.state.record(data, "install-release-recovered", release=release)
+        self.state.save(data)
+        print(release)
+        return release
+
     def install_release(self) -> str:
         self._require_root("install-release")
         release = self.lock["source"]["commit"]
@@ -716,7 +761,7 @@ class NexusDeployment:
             checks.raise_if_failed()
             target = self.release_dir(release)
             if target.exists():
-                raise EternalError("release already installed (releases are immutable; never overwritten)")
+                return self._recover_release_record(target, release)
             ensure_dir(self.releases, mode=0o755, uid=0, gid=0)
             staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=self.releases))
             try:
@@ -739,6 +784,8 @@ class NexusDeployment:
                     capture=False,
                 )
                 info_doc = json.loads((staging / "ETERNAL_BUILDINFO.json").read_text())
+                if not isinstance(info_doc, dict):
+                    raise EternalError("built release build metadata is not a JSON object")
                 if info_doc.get("commit") != release:
                     raise EternalError("built release commit does not match the pinned commit")
                 for dirpath, dirnames, filenames in os.walk(staging):
@@ -885,6 +932,14 @@ class NexusDeployment:
     def _systemctl(self, *args: str, check: bool = True) -> Any:
         return self.host.runner.run(["systemctl", *args], check=check)
 
+    def _stop_proxy_after_failure(self, cause: Exception) -> None:
+        try:
+            result = self._systemctl("stop", TLS_PROXY_UNIT_NAME, check=False)
+        except Exception as stop_error:
+            raise EternalError(f"{cause}; additionally, stopping the TLS proxy failed: {stop_error}") from None
+        if result.returncode != 0:
+            raise EternalError(f"{cause}; additionally, stopping the TLS proxy failed")
+
     def start(self) -> None:
         self._require_root("start")
         release, commit = self.cfg["NX_RELEASE"], self.cfg["NX_APPROVED_COMMIT"]
@@ -905,14 +960,16 @@ class NexusDeployment:
         self._systemctl("daemon-reload")
         self._systemctl("start", TLS_PROXY_UNIT_NAME)
         ollama_checks = Checks()
-        self._check_ollama(ollama_checks)
-        if ollama_checks.failures:
-            self._systemctl("stop", TLS_PROXY_UNIT_NAME, check=False)
+        try:
+            self._check_ollama(ollama_checks)
             ollama_checks.raise_if_failed()
+        except Exception as exc:
+            self._stop_proxy_after_failure(exc)
+            raise
         try:
             self._systemctl("start", UNIT_NAME)
-        except Exception:
-            self._systemctl("stop", TLS_PROXY_UNIT_NAME, check=False)
+        except Exception as exc:
+            self._stop_proxy_after_failure(exc)
             raise
         selection = {"release": release, "commit": commit}
         if data.get("current") != selection:
@@ -1091,9 +1148,14 @@ class NexusDeployment:
         self._admit("restore")
         if ops.path_inside(target_dir, self.base):
             raise EternalError("restore target must be outside NX_BASE_DIR (isolated, non-destructive)")
-        if target_dir.exists() and any(target_dir.iterdir()):
-            raise EternalError("restore target must be empty or absent")
-        target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if target_dir.exists():
+            checks = Checks()
+            check_owner_mode(checks, target_dir, "restore target", uid=self.host.root_uid, mode=0o700)
+            checks.raise_if_failed()
+            if any(target_dir.iterdir()):
+                raise EternalError("restore target must be empty or absent")
+        else:
+            target_dir.mkdir(parents=True, mode=0o700)
         with tarfile.open(archive, mode="r:gz") as tar:
             tar.extractall(target_dir, filter="data")
         info("operator state extracted for review; apply changes only by explicit Owner action")
@@ -1104,7 +1166,9 @@ class NexusDeployment:
         return ops.tailscale_serve_plan(443, self.port)
 
     def ingress_check(self) -> tuple[bool, list[str]]:
-        return ops.check_tailscale_serve(self.host.runner, 443, self.port)
+        return ops.check_tailscale_serve(
+            self.host.runner, 443, self.port, [f"{self.cfg['NX_EXTERNAL_HOST']}:443"]
+        )
 
 
 def _ready_reason(probe: ops.Probe | None) -> str | None:

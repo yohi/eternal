@@ -6,13 +6,26 @@ import json
 import re
 import shutil
 import subprocess
+import argparse
 import unittest
+import os
+from unittest import mock
 from pathlib import Path
+from types import SimpleNamespace
 
-from helpers import REPO, TempDirTestCase
+from helpers import REPO, TempDirTestCase, write_json
 
 from eternal.chronos import CONFIG_SCHEMA as CHRONOS_SCHEMA
-from eternal.common import EternalError, parse_env_file
+from eternal import cli
+from eternal.common import (
+    EternalError,
+    atomic_write,
+    is_full_sha1,
+    is_image_id,
+    is_sha256_hex,
+    load_json,
+    parse_env_file,
+)
 from eternal.nexus import CONFIG_SCHEMA as NEXUS_SCHEMA
 
 CHRONOS_COMMIT = "6f9ed86f2b157e8cfb86287934b458a36624f26f"
@@ -42,9 +55,51 @@ def tracked_files() -> list[Path]:
     try:
         out = subprocess.run(["git", "-C", str(REPO), "ls-files", "-co", "--exclude-standard"],
                              capture_output=True, text=True, check=True).stdout
+        paths = [REPO / line for line in out.splitlines() if line and (REPO / line).is_file()]
     except (OSError, subprocess.CalledProcessError):
-        return [p for p in REPO.rglob("*") if p.is_file() and ".git" not in p.parts]
-    return [REPO / line for line in out.splitlines() if line and (REPO / line).is_file()]
+        paths = [p for p in REPO.rglob("*") if p.is_file() and ".git" not in p.parts]
+    if not paths:
+        return []
+    try:
+        ignored = subprocess.run(
+            ["git", "-C", str(REPO), "check-ignore", "--no-index", "-z", "--stdin"],
+            input="\0".join(path.relative_to(REPO).as_posix() for path in paths) + "\0",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return []
+    if ignored.returncode not in (0, 1):
+        return []
+    ignored_paths = set(ignored.stdout.split("\0"))
+    return [path for path in paths if path.relative_to(REPO).as_posix() not in ignored_paths]
+
+
+class TrackedFileTests(TempDirTestCase):
+    def test_fallback_file_list_excludes_git_ignored_host_files(self) -> None:
+        root = self.tmp
+        (root / ".gitignore").write_text("*.env\n")
+        (root / "deployments").mkdir()
+        ignored = root / "deployments" / "operator.env"
+        visible = root / "deployments" / "service.env.example"
+        ignored.write_text("secret material")
+        visible.write_text("public example")
+        subprocess.run(["git", "-C", str(root), "init", "--quiet"], check=True)
+        real_run = subprocess.run
+
+        def fail_ls_files(args, **kwargs):  # noqa: ANN001, ARG001
+            if args[3] == "ls-files":
+                raise subprocess.CalledProcessError(1, args)
+            return real_run(args, **kwargs)
+
+        with (
+            mock.patch(__name__ + ".REPO", root),
+            mock.patch("test_static.subprocess.run", side_effect=fail_ls_files),
+        ):
+            files = tracked_files()
+        self.assertNotIn(ignored, files)
+        self.assertIn(visible, files)
 
 
 def compose_available() -> bool:
@@ -122,6 +177,138 @@ class ComposeContractTests(unittest.TestCase):
             capture_output=True, text=True, check=False, env={"PATH": "/usr/bin:/bin:" + str(Path(shutil.which("docker")).parent), **env},
         )
         self.assertNotEqual(proc.returncode, 0)
+
+
+class CliAdmissionTests(TempDirTestCase):
+    def test_admission_check_accepts_explicit_chronos_image(self) -> None:
+        image_id = "sha256:" + "a" * 64
+        args = cli.build_parser().parse_args(
+            ["chronos-graph", "admission-check", "--action", "upgrade", "--image", image_id]
+        )
+        self.assertEqual(args.image, image_id)
+
+    def test_admission_check_uses_selected_start_image(self) -> None:
+        image_id = "sha256:" + "a" * 64
+        admission_file = self.tmp / "admission.json"
+        write_json(admission_file, {})
+        dep = SimpleNamespace(
+            cfg={
+                "ETERNAL_SERVICE_ID": "chronos-graph",
+                "ETERNAL_ENVIRONMENT_ID": "pilot-synthetic",
+                "ETERNAL_HOST_ID": "fixture-host",
+                "ETERNAL_ADMISSION_FILE": str(admission_file),
+            },
+            state=SimpleNamespace(path=self.tmp / "state.json", load=lambda: {}),
+            host=SimpleNamespace(policy_path=self.tmp / "policy.yaml", hostname="fixture-host"),
+        )
+        with (
+            mock.patch("eternal.cli.evaluate_admission", return_value=[]) as evaluate,
+            mock.patch("eternal.cli.load_policy", return_value={}),
+        ):
+            result = cli._admission_check(dep, "start", image_id=image_id)
+        self.assertEqual(result, 0)
+        self.assertEqual(evaluate.call_args.args[1].image_id, image_id)
+
+    def test_rollback_admission_check_uses_previous_image(self) -> None:
+        previous = "sha256:" + "b" * 64
+        admission_file = self.tmp / "admission.json"
+        state_path = self.tmp / "state.json"
+        write_json(admission_file, {})
+        write_json(state_path, {})
+        dep = SimpleNamespace(
+            cfg={
+                "ETERNAL_SERVICE_ID": "chronos-graph",
+                "ETERNAL_ENVIRONMENT_ID": "pilot-synthetic",
+                "ETERNAL_HOST_ID": "fixture-host",
+                "ETERNAL_ADMISSION_FILE": str(admission_file),
+            },
+            state=SimpleNamespace(
+                path=state_path,
+                load=lambda: {"current": "sha256:" + "a" * 64, "previous": previous},
+            ),
+            host=SimpleNamespace(policy_path=self.tmp / "policy.yaml", hostname="fixture-host"),
+        )
+        with (
+            mock.patch("eternal.cli.evaluate_admission", return_value=[]) as evaluate,
+            mock.patch("eternal.cli.load_policy", return_value={}),
+        ):
+            result = cli._admission_check(dep, "rollback")
+        self.assertEqual(result, 0)
+        self.assertEqual(evaluate.call_args.args[1].image_id, previous)
+
+    def test_nexus_prepare_admission_matches_network_operation(self) -> None:
+        admission_file = self.tmp / "admission.json"
+        write_json(admission_file, {})
+        dep_class = type("NexusDeployment", (), {})
+        dep = dep_class()
+        dep.cfg = {
+            "ETERNAL_SERVICE_ID": "nexus",
+            "ETERNAL_ENVIRONMENT_ID": "pilot-synthetic",
+            "ETERNAL_HOST_ID": "fixture-host",
+            "ETERNAL_ADMISSION_FILE": str(admission_file),
+            "NX_RELEASE": "a" * 40,
+            "NX_APPROVED_COMMIT": "b" * 40,
+            "NX_REPOSITORY_URL": "https://example.invalid/nexus.git",
+        }
+        dep.host = SimpleNamespace(policy_path=self.tmp / "policy.yaml", hostname="fixture-host")
+        with (
+            mock.patch("eternal.cli.evaluate_admission", return_value=[]) as evaluate,
+            mock.patch("eternal.cli.load_policy", return_value={}),
+        ):
+            result = cli._admission_check(dep, "prepare")
+        context = evaluate.call_args.args[1]
+        self.assertEqual(result, 0)
+        self.assertTrue(context.network_required)
+        self.assertEqual(context.network_repository, dep.cfg["NX_REPOSITORY_URL"])
+
+    def test_nexus_build_admission_uses_locked_release_without_workspace_commit(self) -> None:
+        admission_file = self.tmp / "admission.json"
+        write_json(admission_file, {})
+        dep_class = type("NexusDeployment", (), {})
+        dep = dep_class()
+        dep.cfg = {
+            "ETERNAL_SERVICE_ID": "nexus",
+            "ETERNAL_ENVIRONMENT_ID": "pilot-synthetic",
+            "ETERNAL_HOST_ID": "fixture-host",
+            "ETERNAL_ADMISSION_FILE": str(admission_file),
+            "NX_RELEASE": "a" * 40,
+            "NX_APPROVED_COMMIT": "b" * 40,
+            "NX_REPOSITORY_URL": "https://example.invalid/nexus.git",
+        }
+        dep.lock = {"source": {"commit": "c" * 40}}
+        dep.host = SimpleNamespace(policy_path=self.tmp / "policy.yaml", hostname="fixture-host")
+        with (
+            mock.patch("eternal.cli.evaluate_admission", return_value=[]) as evaluate,
+            mock.patch("eternal.cli.load_policy", return_value={}),
+        ):
+            result = cli._admission_check(dep, "build")
+        context = evaluate.call_args.args[1]
+        self.assertEqual(result, 0)
+        self.assertEqual(context.release, dep.lock["source"]["commit"])
+        self.assertIsNone(context.workspace_commit)
+
+    def test_nexus_token_validation_rejects_missing_file(self) -> None:
+        dep = SimpleNamespace(
+            token_file=self.tmp / "tokens.json",
+            cfg={"NX_WORKSPACE_ID": "fixture"},
+            _load_tokens=mock.Mock(return_value={"schemaVersion": 1, "tokens": []}),
+        )
+        args = argparse.Namespace(config=self.tmp / "config.env", op="tokens", tok_op="validate")
+        with mock.patch("eternal.nexus.NexusDeployment", return_value=dep):
+            result = cli.cmd_nexus(args)
+        self.assertEqual(result, 3)
+        dep._load_tokens.assert_not_called()
+
+    def test_nexus_cli_preflight_is_static_unless_ollama_check_requested(self) -> None:
+        dep = SimpleNamespace(preflight=mock.Mock(return_value=SimpleNamespace(failures=[])))
+        args = cli.build_parser().parse_args(["nexus", "preflight"])
+        with (
+            mock.patch("eternal.nexus.NexusDeployment", return_value=dep),
+            mock.patch("eternal.cli._print_checks"),
+        ):
+            result = cli.cmd_nexus(args)
+        self.assertEqual(result, 0)
+        dep.preflight.assert_called_once_with(check_ollama=False)
 
 
 class PinTests(unittest.TestCase):
@@ -211,6 +398,54 @@ class ExampleConfigTests(TempDirTestCase):
         self.assertTrue(all(re.fullmatch(r"(.)\1{63}", c["token_sha256"]) for c in doc["credentials"]))
 
 
+class FixtureLifecycleTests(unittest.TestCase):
+    def test_tempdir_fixture_restores_umask_when_setup_fails(self) -> None:
+        class SetupFailureCase(TempDirTestCase):
+            def runTest(self) -> None:
+                pass
+
+        original = os.umask(0o077)
+        os.umask(original)
+        result = unittest.TestResult()
+
+        with mock.patch("helpers.tempfile.TemporaryDirectory", side_effect=OSError("fixture setup failed")):
+            SetupFailureCase().run(result)
+
+        observed = os.umask(original)
+        os.umask(observed)
+        self.assertEqual(len(result.errors), 1)
+        self.assertEqual(observed, original)
+
+
+class CommonSafetyTests(TempDirTestCase):
+    def test_atomic_write_reports_post_replace_sync_failure(self) -> None:
+        target = self.tmp / "state.json"
+        fsync = mock.Mock(side_effect=[None, OSError("sync failed")])
+        with mock.patch("eternal.common.os.fsync", fsync):
+            with self.assertRaisesRegex(EternalError, "replaced but durability is unconfirmed"):
+                atomic_write(target, '{"ok": true}\n', mode=0o600)
+        self.assertEqual(target.read_text(), '{"ok": true}\n')
+
+    def test_hash_validators_reject_trailing_newline(self) -> None:
+        self.assertFalse(is_full_sha1("a" * 40 + "\n"))
+        self.assertFalse(is_sha256_hex("a" * 64 + "\n"))
+        self.assertFalse(is_image_id("sha256:" + "a" * 64 + "\n"))
+
+    def test_invalid_utf8_is_reported_as_file_error_without_contents(self) -> None:
+        config = self.tmp / "service.env"
+        registry = self.tmp / "registry.json"
+        config.write_bytes(b"\xffprivate-value")
+        registry.write_bytes(b"\xffprivate-value")
+
+        with self.assertRaisesRegex(EternalError, "configuration file unreadable") as config_error:
+            parse_env_file(config, {})
+        with self.assertRaisesRegex(EternalError, "credential registry is unreadable") as registry_error:
+            load_json(registry, "credential registry")
+
+        self.assertNotIn("private-value", str(config_error.exception))
+        self.assertNotIn("private-value", str(registry_error.exception))
+
+
 class SecretAndStateHygieneTests(unittest.TestCase):
     TOKEN = re.compile(r"\b(cgr|nxr)_[A-Za-z0-9_-]{20,}")
     PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
@@ -231,8 +466,9 @@ class SecretAndStateHygieneTests(unittest.TestCase):
             self.assertFalse(path.name.endswith((".tfstate", ".env")), f"state/env file tracked: {rel}")
 
     def test_no_docker_socket_or_public_exposure(self) -> None:
-        for path in (REPO / "deployments").rglob("*"):
-            if not path.is_file():
+        deployments = REPO / "deployments"
+        for path in tracked_files():
+            if deployments not in path.parents or not path.is_file():
                 continue
             text = path.read_text(encoding="utf-8")
             for line in text.splitlines():

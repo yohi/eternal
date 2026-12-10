@@ -43,7 +43,10 @@ def build_parser() -> argparse.ArgumentParser:
         p = ops.add_parser("preflight", help="run fail-closed host checks without changing anything")
         if service == "chronos-graph":
             p.add_argument("--build", action="store_true", help="check build prerequisites instead of runtime")
-        ops.add_parser("admission-check", help="evaluate admission for an action").add_argument("--action", required=True)
+        else:
+            p.add_argument("--check-ollama", action="store_true", help="also verify the running local Ollama TLS proxy")
+        admission = ops.add_parser("admission-check", help="evaluate admission for an action")
+        admission.add_argument("--action", required=True)
         ops.add_parser("start")
         ops.add_parser("stop")
         ops.add_parser("restart")
@@ -54,6 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
         ing.add_parser("plan", help="print the Tailscale Serve commands for Owner execution")
         ing.add_parser("check", help="read-only verification of the Serve mapping and Funnel state")
         if service == "chronos-graph":
+            admission.add_argument("--image", help="image ID to check for start or upgrade admission")
             ops.choices["start"].add_argument("--image", help="admitted image ID (sha256:...)")
             ops.add_parser("build", help="build the pinned upstream artifact (downloads; needs build admission)")
             b = ops.add_parser("backup")
@@ -106,19 +110,29 @@ def cmd_policy_check(args: argparse.Namespace) -> int:  # noqa: ARG001
     return 0
 
 
-def _admission_check(dep, action: str) -> int:  # noqa: ANN001
+def _admission_check(dep, action: str, image_id: str | None = None) -> int:  # noqa: ANN001
     from .common import load_json
 
     ctx_kwargs = {}
     if dep.__class__.__name__ == "NexusDeployment":
+        network_required = action in {"prepare", "update_commit"}
         ctx_kwargs = {
-            "release": dep.cfg["NX_RELEASE"],
-            "workspace_commit": dep.cfg["NX_APPROVED_COMMIT"],
+            "release": dep.lock["source"]["commit"] if action == "build" else dep.cfg["NX_RELEASE"],
             "forbidden_providers": frozenset({"cloudflare.tunnel", "cloudflare.workers_paid", "cloudflare.containers"}),
+            "network_required": network_required,
+            "network_repository": dep.cfg["NX_REPOSITORY_URL"] if network_required else None,
         }
+        if action != "build":
+            ctx_kwargs["workspace_commit"] = dep.cfg["NX_APPROVED_COMMIT"]
     else:
-        current = dep.state.load().get("current") if dep.state.path.exists() else None
-        ctx_kwargs = {"image_id": current} if current else {}
+        state = dep.state.load() if dep.state.path.exists() else {}
+        if action == "rollback":
+            selected_image = state.get("previous")
+        elif action in {"start", "upgrade"} and image_id:
+            selected_image = image_id
+        else:
+            selected_image = state.get("current")
+        ctx_kwargs = {"image_id": selected_image} if selected_image else {}
     ctx = AdmissionContext(
         service=dep.cfg["ETERNAL_SERVICE_ID"],
         environment=dep.cfg["ETERNAL_ENVIRONMENT_ID"],
@@ -149,7 +163,7 @@ def cmd_chronos(args: argparse.Namespace) -> int:
         _print_checks(checks)
         return 0 if not checks.failures else 3
     if op == "admission-check":
-        return _admission_check(dep, args.action)
+        return _admission_check(dep, args.action, getattr(args, "image", None))
     if op == "build":
         dep.build()
     elif op == "start":
@@ -237,7 +251,7 @@ def cmd_nexus(args: argparse.Namespace) -> int:
     dep = NexusDeployment(args.config)
     op = args.op
     if op == "preflight":
-        checks = dep.preflight()
+        checks = dep.preflight(check_ollama=args.check_ollama)
         _print_checks(checks)
         return 0 if not checks.failures else 3
     if op == "admission-check":
@@ -279,7 +293,12 @@ def cmd_nexus(args: argparse.Namespace) -> int:
             print(dep.render_journald(), end="")
     elif op == "tokens":
         if args.tok_op == "validate":
-            errors = validate_token_doc(dep._load_tokens(), dep.cfg["NX_WORKSPACE_ID"])  # noqa: SLF001
+            from .common import load_json
+
+            if not dep.token_file.is_file():
+                print("FAIL token file is missing")
+                return 3
+            errors = validate_token_doc(load_json(dep.token_file, "token file"), dep.cfg["NX_WORKSPACE_ID"])
             print("PASS token file valid" if not errors else "\n".join(f"FAIL {e}" for e in errors))
             return 0 if not errors else 3
         if args.tok_op == "add":

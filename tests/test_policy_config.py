@@ -56,6 +56,8 @@ class PolicyTests(TempDirTestCase):
             parse_policy_yaml("a: 1\na: 2\n")
         with self.assertRaises(EternalError):
             parse_policy_yaml("a:\n   b: 1\n")
+        with self.assertRaises(EternalError):
+            parse_policy_yaml("version: 1\n  currency: USD\n")
 
 
 class AdmissionTests(TempDirTestCase):
@@ -93,6 +95,42 @@ class AdmissionTests(TempDirTestCase):
         dependency["monthlyUsd"] = 5.01
         self.assertTrue(any("exceeds" in f for f in self.failures(doc)))
 
+    def test_decimal_sum_equal_to_budget_is_admitted(self) -> None:
+        doc = copy.deepcopy(self.doc)
+        for dep_id, amount in (("host_compute", 0.10), ("chronos_build_downloads", 0.20)):
+            dependency = next(dep for dep in doc["dependencies"] if dep.get("id") == dep_id)
+            dependency.update(
+                {
+                    "billing": "fixed_subscription",
+                    "monthlyUsd": amount,
+                    "ownerApproved": True,
+                    "evidence": "fixture: approved fixed price",
+                }
+            )
+        admission_path = write_json(self.tmp / "admission.json", doc)
+        policy_path = self.tmp / "policy.yaml"
+        policy_path.write_text(POLICY_PATH.read_text().replace("fixed_monthly_budget_usd: 5", "fixed_monthly_budget_usd: 0.30"))
+        build_ctx = AdmissionContext(
+            service="chronos-graph",
+            environment="pilot-synthetic",
+            host_id=HOSTNAME,
+            action="build",
+        )
+        require_admission(admission_path, build_ctx, policy_path=policy_path, hostname=HOSTNAME)
+
+    def test_unhashable_owner_action_is_rejected_without_exception(self) -> None:
+        doc = copy.deepcopy(self.doc)
+        doc["ownerDecision"]["actions"] = ["start", {}]
+        failures = self.failures(doc)
+        self.assertTrue(any("actions" in failure for failure in failures))
+
+    def test_unhashable_billing_type_is_rejected_without_exception(self) -> None:
+        for billing in ([], {}):
+            with self.subTest(billing=billing):
+                doc = copy.deepcopy(self.doc)
+                doc["dependencies"][0]["billing"] = billing
+                self.assertTrue(any("billing" in failure for failure in self.failures(doc)))
+
     def test_nan_and_infinite_monthly_amounts_are_rejected(self) -> None:
         for amount in (float("nan"), float("inf"), float("-inf"), True):
             with self.subTest(amount=amount):
@@ -106,7 +144,7 @@ class AdmissionTests(TempDirTestCase):
                 })
                 self.assertTrue(self.failures(doc))
 
-    def test_aggregate_overflow_and_ambiguous_evidence_are_rejected(self) -> None:
+    def test_aggregate_over_budget_and_ambiguous_evidence_are_rejected(self) -> None:
         doc = copy.deepcopy(self.doc)
         for dep_id in ("host_compute", "chronos_build_downloads"):
             dependency = next(dep for dep in doc["dependencies"] if dep.get("id") == dep_id)
@@ -122,7 +160,7 @@ class AdmissionTests(TempDirTestCase):
             host_id=HOSTNAME,
             action="build",
         )
-        self.assertTrue(any("not finite" in failure for failure in self.failures(doc, build_ctx)))
+        self.assertTrue(any("exceeds" in failure for failure in self.failures(doc, build_ctx)))
 
         doc = copy.deepcopy(self.doc)
         doc["dependencies"][0]["evidence"] = "TBD"

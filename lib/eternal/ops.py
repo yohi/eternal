@@ -7,7 +7,7 @@ import json
 import os
 import ssl
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -59,6 +59,7 @@ class StateFile:
 class Probe:
     status: int | None
     body: str
+    error: str | None = None
 
 
 def http_probe(port: int, path: str, *, host_header: str | None = None, timeout: float = 4.0) -> Probe:
@@ -70,7 +71,7 @@ def http_probe(port: int, path: str, *, host_header: str | None = None, timeout:
         response = conn.getresponse()
         body = response.read(512).decode("utf-8", "replace")
         return Probe(response.status, body)
-    except OSError:
+    except (OSError, http.client.HTTPException):
         return Probe(None, "")
     finally:
         conn.close()
@@ -86,10 +87,10 @@ def https_probe(port: int, path: str, *, ca_file: Path, timeout: float = 4.0) ->
         response = conn.getresponse()
         raw_body = response.read(64 * 1024 + 1)
         if len(raw_body) > 64 * 1024:
-            return Probe(response.status, "")
+            return Probe(response.status, "", error="response exceeds 64 KiB")
         body = raw_body.decode("utf-8", "replace")
         return Probe(response.status, body)
-    except (OSError, ssl.SSLError):
+    except (OSError, ssl.SSLError, http.client.HTTPException):
         return Probe(None, "")
     finally:
         if conn is not None:
@@ -106,11 +107,15 @@ def wait_until(
 ) -> bool:
     deadline = clock() + timeout
     while True:
-        if predicate():
-            return True
-        if clock() >= deadline:
+        remaining = deadline - clock()
+        if remaining <= 0:
             return False
-        sleep(interval)
+        if predicate():
+            return clock() <= deadline
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return False
+        sleep(min(interval, remaining))
 
 
 # --------------------------------------------------------------------------
@@ -126,7 +131,9 @@ def tailscale_serve_plan(https_port: int, backend_port: int) -> list[str]:
     ]
 
 
-def check_tailscale_serve(runner: Runner, https_port: int, backend_port: int) -> tuple[bool, list[str]]:
+def check_tailscale_serve(
+    runner: Runner, https_port: int, backend_port: int, expected_hostports: Sequence[str]
+) -> tuple[bool, list[str]]:
     """Read-only check: the HTTPS port proxies to the loopback backend and Funnel is off.
 
     Returns ``(ok, findings)``. A missing tailscale CLI or unparsable status is
@@ -141,30 +148,49 @@ def check_tailscale_serve(runner: Runner, https_port: int, backend_port: int) ->
         status = json.loads(result.stdout or "{}")
     except json.JSONDecodeError:
         return False, ["UNKNOWN: tailscale serve status is not JSON"]
+    if status is None:
+        return False, ["Serve is not configured"]
+    if not isinstance(status, dict):
+        return False, ["UNKNOWN: tailscale serve status has an unexpected JSON type"]
     findings: list[str] = []
     ok = True
     funnel = status.get("AllowFunnel") or {}
+    if not isinstance(funnel, dict):
+        return False, ["UNKNOWN: tailscale Serve funnel status has an unexpected JSON type"]
     if any(bool(v) for v in funnel.values()):
         ok = False
         findings.append("Funnel is enabled on at least one endpoint (forbidden)")
     expected = f"http://127.0.0.1:{backend_port}"
     matched = False
-    for hostport, web in (status.get("Web") or {}).items():
+    web_config = status.get("Web") or {}
+    if not isinstance(web_config, dict):
+        return False, ["UNKNOWN: tailscale Serve web status has an unexpected JSON type"]
+    for hostport, web in web_config.items():
         if not str(hostport).endswith(f":{https_port}"):
             continue
-        handlers = (web or {}).get("Handlers") or {}
+        if not isinstance(web, dict):
+            return False, ["UNKNOWN: tailscale Serve host status has an unexpected JSON type"]
+        handlers = web.get("Handlers") or {}
+        if not isinstance(handlers, dict):
+            return False, ["UNKNOWN: tailscale Serve handlers have an unexpected JSON type"]
         for route, handler in handlers.items():
-            proxy = (handler or {}).get("Proxy")
-            if route == "/" and proxy == expected:
+            if not isinstance(handler, dict):
+                return False, ["UNKNOWN: tailscale Serve handler has an unexpected JSON type"]
+            proxy = handler.get("Proxy")
+            if route == "/" and proxy == expected and hostport in expected_hostports:
                 matched = True
             elif proxy is not None and not str(proxy).startswith("http://127.0.0.1:"):
                 ok = False
                 findings.append(f"HTTPS :{https_port} proxies to a non-loopback backend")
     if not matched:
         ok = False
-        findings.append(f"HTTPS :{https_port} does not proxy / to {expected}")
+        findings.append(f"HTTPS :{https_port} does not proxy / to {expected} on a configured host")
     tcp = status.get("TCP") or {}
+    if not isinstance(tcp, dict):
+        return False, ["UNKNOWN: tailscale Serve TCP status has an unexpected JSON type"]
     entry = tcp.get(str(https_port)) or {}
+    if not isinstance(entry, dict):
+        return False, ["UNKNOWN: tailscale Serve TCP endpoint has an unexpected JSON type"]
     if entry and entry.get("HTTPS") is not True:
         ok = False
         findings.append(f"TCP :{https_port} is not HTTPS-terminated by Serve")

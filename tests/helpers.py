@@ -198,6 +198,7 @@ class ProbeScript:
 class TempDirTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, self._old_umask)
         self._tmp = tempfile.TemporaryDirectory(prefix="eternal-test-")
         self.tmp = Path(self._tmp.name)
         self.uid = os.getuid()
@@ -213,7 +214,6 @@ class TempDirTestCase(unittest.TestCase):
                     except OSError:
                         pass
         self._tmp.cleanup()
-        os.umask(self._old_umask)
 
 
 def fake_account(name: str, uid: int, gid: int, home: Path) -> SimpleNamespace:

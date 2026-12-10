@@ -22,4 +22,4 @@ lint: ## Lint Python (ruff via uvx) and Markdown (markdownlint-cli2 via npx)
 	uvx ruff check lib tests bin/eternalctl
 	npx --yes markdownlint-cli2 "**/*.md"
 
-verify: lint test test-root ## Run every offline check
+verify: lint test test-root ## Run lint and all tests (lint tools may download if uncached)

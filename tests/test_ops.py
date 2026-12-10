@@ -7,12 +7,16 @@ network.
 
 from __future__ import annotations
 
+import os
+import http.client
+import json
 import shutil
 import ssl
 import subprocess
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections.abc import Iterator
@@ -68,6 +72,18 @@ def _openssl(directory: Path, *args: str) -> None:
         raise RuntimeError(f"OpenSSL test-certificate generation failed: {result.stderr.strip()}")
 
 
+def _external_test_tempdir() -> Path:
+    repository = REPO.resolve()
+    for candidate in (Path(tempfile.gettempdir()), Path("/tmp")):
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved.is_dir() and os.access(resolved, os.W_OK) and not resolved.is_relative_to(repository):
+            return resolved
+    raise RuntimeError("no writable temporary directory exists outside the repository")
+
+
 def _make_signed_server(directory: Path, name: str, san: str) -> tuple[Path, Path]:
     key = f"{name}.key"
     request = f"{name}.csr"
@@ -100,7 +116,9 @@ def _make_signed_server(directory: Path, name: str, san: str) -> tuple[Path, Pat
 class HttpsProbeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls._temporary_directory = tempfile.TemporaryDirectory(prefix="eternal-tls-test-")
+        cls._temporary_directory = tempfile.TemporaryDirectory(
+            prefix="eternal-tls-test-", dir=_external_test_tempdir()
+        )
         cls.addClassCleanup(cls._temporary_directory.cleanup)
         cls.tls_dir = Path(cls._temporary_directory.name)
         _openssl(
@@ -128,6 +146,11 @@ class HttpsProbeTests(unittest.TestCase):
         self.assertTrue(self.tls_dir.is_dir())
         self.assertFalse(self.tls_dir.is_relative_to(REPO))
 
+    def test_temp_directory_falls_back_when_default_is_inside_repository(self) -> None:
+        with mock.patch("test_ops.tempfile.gettempdir", return_value=str(REPO)):
+            directory = _external_test_tempdir()
+        self.assertFalse(directory.is_relative_to(REPO.resolve()))
+
     def test_trusted_ip_san_returns_response(self) -> None:
         with local_tls_server(self.server_certificate, self.server_key) as port:
             result = ops.https_probe(port, "/api/tags", ca_file=self.tls_dir / "ca.pem")
@@ -144,6 +167,16 @@ class HttpsProbeTests(unittest.TestCase):
         self.assertEqual(result.status, 200)
         self.assertIn("nomic-embed-text:latest", result.body)
 
+    def test_https_probe_reports_oversized_response(self) -> None:
+        _Handler.body = b"x" * (64 * 1024 + 1)
+        try:
+            with local_tls_server(self.server_certificate, self.server_key) as port:
+                result = ops.https_probe(port, "/api/tags", ca_file=self.tls_dir / "ca.pem")
+        finally:
+            _Handler.body = b'{"models":[{"name":"nomic-embed-text:latest"}]}'
+        self.assertEqual(result.status, 200)
+        self.assertEqual(result.error, "response exceeds 64 KiB")
+
     def test_untrusted_ca_fails_closed(self) -> None:
         with local_tls_server(self.server_certificate, self.server_key) as port:
             result = ops.https_probe(port, "/api/tags", ca_file=self.tls_dir / "untrusted-ca.pem")
@@ -155,6 +188,86 @@ class HttpsProbeTests(unittest.TestCase):
             result = ops.https_probe(port, "/api/tags", ca_file=self.tls_dir / "ca.pem")
         self.assertIsNone(result.status)
         self.assertEqual(result.body, "")
+
+
+class WaitUntilTests(unittest.TestCase):
+    def test_late_success_is_not_accepted(self) -> None:
+        now = [0.0]
+
+        def predicate() -> bool:
+            now[0] = 15.0
+            return True
+
+        self.assertFalse(ops.wait_until(predicate, timeout=12, clock=lambda: now[0]))
+
+    def test_no_probe_starts_after_deadline(self) -> None:
+        called = False
+        ticks = iter([0.0, 12.1])
+
+        def predicate() -> bool:
+            nonlocal called
+            called = True
+            return True
+
+        self.assertFalse(ops.wait_until(predicate, timeout=12, clock=lambda: next(ticks)))
+        self.assertFalse(called)
+
+    def test_sleep_is_capped_at_remaining_time(self) -> None:
+        now = [0.0]
+        sleeps: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        self.assertFalse(
+            ops.wait_until(lambda: False, timeout=12, interval=5, sleep=sleep, clock=lambda: now[0])
+        )
+        self.assertEqual(sleeps, [5, 5, 2])
+
+
+class HttpExceptionTests(unittest.TestCase):
+    def test_http_protocol_error_becomes_probe_failure(self) -> None:
+        connection = mock.Mock()
+        connection.getresponse.side_effect = http.client.BadStatusLine("invalid")
+        with mock.patch("eternal.ops.http.client.HTTPConnection", return_value=connection):
+            result = ops.http_probe(8080, "/health")
+        self.assertEqual(result, ops.Probe(None, ""))
+        connection.close.assert_called_once()
+
+    def test_https_protocol_error_becomes_probe_failure(self) -> None:
+        connection = mock.Mock()
+        connection.getresponse.side_effect = http.client.BadStatusLine("invalid")
+        with (
+            mock.patch("eternal.ops.ssl.create_default_context"),
+            mock.patch("eternal.ops.http.client.HTTPSConnection", return_value=connection),
+        ):
+            result = ops.https_probe(8443, "/health", ca_file=Path("/ca.pem"))
+        self.assertEqual(result, ops.Probe(None, ""))
+        connection.close.assert_called_once()
+
+
+class TailscaleServeTests(unittest.TestCase):
+    def runner_for(self, payload: object) -> mock.Mock:
+        runner = mock.Mock()
+        runner.which.return_value = "/usr/bin/tailscale"
+        runner.run.return_value = mock.Mock(returncode=0, stdout=json.dumps(payload))
+        return runner
+
+    def test_unconfigured_null_is_a_normal_failure(self) -> None:
+        ok, findings = ops.check_tailscale_serve(
+            self.runner_for(None), 8443, 8765, ["cg-host.example.ts.net:8443"]
+        )
+        self.assertFalse(ok)
+        self.assertTrue(findings)
+        self.assertNotIn("UNKNOWN", findings[0])
+
+    def test_unexpected_json_shape_is_unknown(self) -> None:
+        ok, findings = ops.check_tailscale_serve(
+            self.runner_for([]), 8443, 8765, ["cg-host.example.ts.net:8443"]
+        )
+        self.assertFalse(ok)
+        self.assertIn("UNKNOWN", findings[0])
 
 
 if __name__ == "__main__":

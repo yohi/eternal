@@ -7,6 +7,7 @@ import os
 import sqlite3
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from helpers import (
     GIB,
@@ -26,13 +27,39 @@ from helpers import (
 )
 
 from eternal import ops
-from eternal.chronos import ChronosDeployment, Host, _is_guard_rule, validate_registry_doc
+from eternal.chronos import ChronosDeployment, Host, _copy_fsync, _is_guard_rule, validate_registry_doc
 from eternal.common import AdmissionError, Checks, EternalError, PreflightError, Result
 
 GUARD = {
     "DOCKER-USER": "-A DOCKER-USER -i br-eternal-cg -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP",
     "INPUT": "-A INPUT -i br-eternal-cg -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP",
 }
+
+
+class CopyFsyncTests(TempDirTestCase):
+    def test_copy_failure_removes_only_its_partial_destination(self) -> None:
+        src = self.tmp / "source"
+        dest = self.tmp / "destination"
+        src.write_bytes(b"payload")
+        with mock.patch("eternal.chronos.shutil.copyfileobj", side_effect=OSError("copy failed")):
+            with self.assertRaisesRegex(OSError, "copy failed"):
+                _copy_fsync(src, dest)
+        self.assertFalse(dest.exists())
+
+    def test_copy_failure_preserves_replacement_at_destination_path(self) -> None:
+        src = self.tmp / "source"
+        dest = self.tmp / "destination"
+        src.write_bytes(b"payload")
+
+        def replace_then_fail(_source, _target, _length) -> None:  # noqa: ANN001
+            dest.unlink()
+            dest.write_bytes(b"replacement")
+            raise OSError("copy failed")
+
+        with mock.patch("eternal.chronos.shutil.copyfileobj", side_effect=replace_then_fail):
+            with self.assertRaisesRegex(OSError, "copy failed"):
+                _copy_fsync(src, dest)
+        self.assertEqual(dest.read_bytes(), b"replacement")
 
 
 class ChronosFixture(TempDirTestCase):
@@ -274,6 +301,11 @@ class LifecycleTests(ChronosFixture):
         self.dep().stop()
         self.assertTrue(any("down" in a for a in self.runner.find("docker", "compose")))
 
+    def test_container_list_failure_is_not_treated_as_stopped(self) -> None:
+        self.runner.on(("docker", "compose"), Result(1, "", "daemon unavailable"))
+        with self.assertRaisesRegex(EternalError, "container listing"):
+            self.dep().running_container("eternal/chronos-graph:test")
+
     def test_health(self) -> None:
         self.assertTrue(self.dep().health())
         self.probe.responses["/readyz"] = ops.Probe(503, "")
@@ -295,6 +327,14 @@ class CredentialTests(ChronosFixture):
         bad = registry_doc()
         bad["credentials"].append(dict(bad["credentials"][0], id="dup"))
         self.assertTrue(validate_registry_doc(bad))
+
+    def test_registry_unhashable_identifiers_are_reported_as_validation_errors(self) -> None:
+        for field in ("id", "token_sha256"):
+            with self.subTest(field=field):
+                bad = registry_doc()
+                bad["credentials"][0][field] = []
+                errors = validate_registry_doc(bad)
+                self.assertTrue(errors)
 
     def test_add_revoke_remove_atomic(self) -> None:
         dep = self.dep()
@@ -382,6 +422,17 @@ class BackupRestoreTests(ChronosFixture):
         with self.assertRaises(PreflightError):
             self.dep().backup()
 
+    def test_same_timestamp_backup_uses_a_distinct_name(self) -> None:
+        self.make_db(self.data / "memories.db", self.SCHEMA)
+        self.script_docker({}, IMAGE_A)
+        dep = self.dep()
+        with mock.patch("eternal.chronos.ops.utc_stamp", return_value="20261211T120000Z"):
+            first = dep.backup("same")
+            second = dep.backup("same")
+        self.assertNotEqual(first, second)
+        self.assertTrue(first.is_file())
+        self.assertTrue(second.is_file())
+
     def test_isolated_restore(self) -> None:
         self.make_db(self.data / "memories.db", self.SCHEMA)
         self.script_docker({}, IMAGE_A)
@@ -427,6 +478,20 @@ class BackupRestoreTests(ChronosFixture):
         self.assertEqual(run[run.index("--network") + 1], "none")
         self.assertNotIn("eternal/chronos-graph:aaaaaaaaaaaa", run)
 
+    def test_restore_check_reports_container_stop_failure(self) -> None:
+        dep = self.dep()
+        self.record_artifacts(dep, self.SCHEMA)
+        data = dep.state.load()
+        data["current"] = IMAGE_A
+        dep.state.save(data)
+        target = self.tmp / "restore-check-stop-failure"
+        target.mkdir(mode=0o700)
+        self.runner.on(("docker", "inspect", "--format", "{{.State.Health.Status}}"), Result(0, "healthy\n"))
+        self.runner.on(("docker", "stop"), Result(1, "", "stop failed"))
+
+        with self.assertRaisesRegex(EternalError, "stop"):
+            dep.restore_check(target)
+
     def test_restore_refuses_newer_schema(self) -> None:
         self.make_db(self.data / "memories.db", [*self.SCHEMA, "0009_future.sql"])
         self.script_docker({}, IMAGE_A)
@@ -460,6 +525,21 @@ class UpgradeRollbackTests(ChronosFixture):
         self.assertEqual((data["current"], data["previous"]), (IMAGE_B, IMAGE_A))
         self.assertTrue(data["preUpgradeBackup"].endswith("pre-upgrade.db"))
         self.assertTrue((self.backups / data["preUpgradeBackup"]).exists())
+
+    def test_failed_upgrade_keeps_attempt_metadata_without_switching_current(self) -> None:
+        schema = ["0000_system.sql"]
+        dep = self.prepare(schema, schema, schema)
+        with mock.patch.object(dep, "_start_locked", side_effect=EternalError("start failed")):
+            with self.assertRaisesRegex(EternalError, "start failed"):
+                dep.upgrade(IMAGE_B)
+        data = dep.state.load()
+        self.assertEqual(data["current"], IMAGE_A)
+        self.assertTrue(data["preUpgradeBackup"])
+        attempt = data["history"][-1]
+        self.assertEqual(attempt["event"], "upgrade-attempt")
+        self.assertEqual(attempt["fromImage"], IMAGE_A)
+        self.assertEqual(attempt["toImage"], IMAGE_B)
+        self.assertEqual(attempt["backup"], data["preUpgradeBackup"])
 
     def test_rollback_with_same_schema(self) -> None:
         schema = ["0000_system.sql"]
@@ -526,6 +606,19 @@ class GuardAndIngressTests(ChronosFixture):
         inserts = self.runner.find("iptables", "-I")
         self.assertEqual({a[2] for a in inserts}, {"DOCKER-USER", "INPUT"})
 
+    def test_guard_apply_validates_all_chains_before_mutating(self) -> None:
+        unknown = GUARD["INPUT"] + " -m comment --comment modified"
+        rules = {
+            "DOCKER-USER": [],
+            "INPUT": [unknown],
+            "FORWARD": ["-A FORWARD -j DOCKER-USER"],
+        }
+        self.configure_firewall(rules)
+        with self.assertRaisesRegex(EternalError, "unrecognized"):
+            self.dep().egress_guard_apply()
+        self.assertEqual(self.runner.find("iptables", "-I"), [])
+        self.assertEqual(self.runner.find("iptables", "-D"), [])
+
     def test_guard_check_accepts_effective_order(self) -> None:
         self.configure_firewall(self.valid_firewall_rules())
         checks = Checks()
@@ -587,6 +680,14 @@ class GuardAndIngressTests(ChronosFixture):
         }
         self.runner.on(("tailscale", "serve", "status"), Result(0, json.dumps(good)))
         self.assertTrue(dep.ingress_check()[0])
+        wrong_host = {
+            "TCP": {"8443": {"HTTPS": True}},
+            "Web": {"other-host.example.ts.net:8443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8765"}}}},
+        }
+        self.runner.on(("tailscale", "serve", "status"), Result(0, json.dumps(wrong_host)))
+        ok, findings = dep.ingress_check()
+        self.assertFalse(ok)
+        self.assertTrue(any("configured host" in finding for finding in findings))
         funnel = dict(good, AllowFunnel={"cg-host.example.ts.net:8443": True})
         self.runner.on(("tailscale", "serve", "status"), Result(0, json.dumps(funnel)))
         self.assertFalse(dep.ingress_check()[0])

@@ -150,10 +150,15 @@ def validate_registry_doc(doc: Any) -> list[str]:
             expires = None
         if expires is None or expires.tzinfo is None:
             errors.append(f"{label} expires_at must be ISO 8601 with a timezone")
-        if raw["id"] in ids or raw["token_sha256"] in hashes:
-            errors.append(f"{label} duplicates an id or token hash")
-        ids.add(raw["id"])
-        hashes.add(raw["token_sha256"])
+        credential_id, token_hash = raw["id"], raw["token_sha256"]
+        if isinstance(credential_id, str):
+            if credential_id in ids:
+                errors.append(f"{label} duplicates an id or token hash")
+            ids.add(credential_id)
+        if isinstance(token_hash, str):
+            if token_hash in hashes:
+                errors.append(f"{label} duplicates an id or token hash")
+            hashes.add(token_hash)
     return errors
 
 
@@ -456,6 +461,8 @@ class ChronosDeployment:
 
     def running_container(self, tag: str) -> str | None:
         result = self.compose(tag, "ps", "-q", CONTAINER_SERVICE, check=False)
+        if result.returncode != 0:
+            raise EternalError("container listing failed; running state is unknown")
         cid = result.stdout.strip()
         return cid or None
 
@@ -576,12 +583,20 @@ class ChronosDeployment:
         if not inspected["FORWARD"] or inspected["FORWARD"][0].split() != ["-A", "FORWARD", "-j", "DOCKER-USER"]:
             raise EternalError("DOCKER-USER is not first in FORWARD; refusing an ineffective egress guard")
 
-        for rule in self.egress_guard_rules():
+        rules = self.egress_guard_rules()
+        for rule in rules:
+            chain, spec = rule[0], rule[1:]
+            expected = ["-A", chain, *spec]
+            if any(
+                _is_guard_rule(line, chain, self.cfg["CHRONOS_BRIDGE_NAME"]) and line.split() != expected
+                for line in inspected[chain]
+            ):
+                raise EternalError(f"unrecognized Eternal-like rule in {chain}; refusing to replace firewall state")
+
+        for rule in rules:
             chain, spec = rule[0], rule[1:]
             expected = ["-A", chain, *spec]
             existing = inspected[chain]
-            if any(_is_guard_rule(line, chain, self.cfg["CHRONOS_BRIDGE_NAME"]) and line.split() != expected for line in existing):
-                raise EternalError(f"unrecognized Eternal-like rule in {chain}; refusing to replace firewall state")
             matching = sum(line.split() == expected for line in existing)
             if matching == 1 and existing[0].split() == expected:
                 continue
@@ -599,7 +614,12 @@ class ChronosDeployment:
         return ops.tailscale_serve_plan(int(self.cfg["CHRONOS_TS_HTTPS_PORT"]), self.bind_port)
 
     def ingress_check(self) -> tuple[bool, list[str]]:
-        return ops.check_tailscale_serve(self.host.runner, int(self.cfg["CHRONOS_TS_HTTPS_PORT"]), self.bind_port)
+        return ops.check_tailscale_serve(
+            self.host.runner,
+            int(self.cfg["CHRONOS_TS_HTTPS_PORT"]),
+            self.bind_port,
+            self.cfg["CHRONOS_INGRESS_HOSTS"].split(","),
+        )
 
     # ---- credentials ---------------------------------------------------
 
@@ -693,7 +713,12 @@ class ChronosDeployment:
         checks.raise_if_failed()
         data = self.state.load()
         tag = self._current_tag(data)
-        name = f"chronos-{ops.utc_stamp()}-{label}.db"
+        base_name = f"chronos-{ops.utc_stamp()}-{label}"
+        name = f"{base_name}.db"
+        collision = 1
+        while (self.backup_dir / name).exists() or (self.backup_dir / name).with_suffix(".json").exists():
+            name = f"{base_name}-{collision}.db"
+            collision += 1
         dest = self.backup_dir / name
         if self.running_container(tag):
             staging = self.data_dir / f".eternal-backup-{name}"
@@ -813,6 +838,7 @@ class ChronosDeployment:
                     current,
                 ]
             )
+            stop_error: str | None = None
             try:
                 healthy = ops.wait_until(
                     lambda: (
@@ -824,9 +850,19 @@ class ChronosDeployment:
                     clock=self.host.clock,
                 )
             finally:
-                runner.run(["docker", "stop", "--timeout", "60", name], check=False)
+                try:
+                    stopped = runner.run(["docker", "stop", "--timeout", "60", name], check=False)
+                    if stopped.returncode != 0:
+                        stop_error = "docker stop exited unsuccessfully"
+                except EternalError as exc:
+                    stop_error = str(exc)
             if not healthy:
-                raise EternalError("restored data did not become ready in the isolated check")
+                message = "restored data did not become ready in the isolated check"
+                if stop_error:
+                    message += f"; cleanup failed: {stop_error}"
+                raise EternalError(message)
+            if stop_error:
+                raise EternalError(f"restored data became ready, but cleanup failed: {stop_error}")
             info("isolated restore check: ready (verify a synthetic memory via memory_search before switching)")
 
     # ---- upgrade / rollback --------------------------------------------
@@ -843,6 +879,14 @@ class ChronosDeployment:
             backup = self._backup_locked("pre-upgrade") if db.exists() else None
             data = self.state.load()
             data["preUpgradeBackup"] = backup.name if backup else None
+            self.state.record(
+                data,
+                "upgrade-attempt",
+                fromImage=current,
+                toImage=image_id,
+                backup=backup.name if backup else None,
+            )
+            self.state.save(data)
             self.compose(self._current_tag(data), "down", "--timeout", "60")
             self.state.record(data, "upgrade", fromImage=current, toImage=image_id)
             self._start_locked(data, image_id)
@@ -903,10 +947,20 @@ def _guard_rule_spec(chain: str, bridge: str) -> list[str]:
 
 def _copy_fsync(src: Path, dest: Path) -> None:
     fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
-    with os.fdopen(fd, "wb") as out, src.open("rb") as inp:
-        shutil.copyfileobj(inp, out, 1024 * 1024)
-        out.flush()
-        os.fsync(out.fileno())
+    created = os.fstat(fd)
+    try:
+        with os.fdopen(fd, "wb") as out, src.open("rb") as inp:
+            shutil.copyfileobj(inp, out, 1024 * 1024)
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:
+        try:
+            current = dest.lstat()
+            if (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino):
+                dest.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _sqlite_backup(src: Path, dest: Path) -> None:
