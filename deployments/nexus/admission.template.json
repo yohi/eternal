@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "service": "nexus",
+  "environment": "pilot",
+  "host": "REPLACE-WITH-HOSTNAME",
+  "ownerDecision": {
+    "approved": false,
+    "approvedBy": "",
+    "approvedAt": "",
+    "actions": []
+  },
+  "dataScope": "synthetic",
+  "artifact": {
+    "approvedReleases": [],
+    "approvedWorkspaceCommits": []
+  },
+  "build": {
+    "egressApproved": false
+  },
+  "network": {
+    "egressApproved": false,
+    "approvedRepositories": []
+  },
+  "exposure": {
+    "mode": "tailscale-serve",
+    "approved": false,
+    "funnel": false,
+    "public": false
+  },
+  "dependencies": [
+    {
+      "id": "host_compute",
+      "name": "operator-owned host (compute, storage, power)",
+      "provider": "compute.self_hosted",
+      "billing": "existing_fixed",
+      "monthlyUsd": 0,
+      "variableCharges": false,
+      "evidence": ""
+    },
+    {
+      "id": "private_ingress",
+      "name": "tailscale (private ingress)",
+      "billing": "unknown",
+      "monthlyUsd": 0,
+      "variableCharges": false,
+      "evidence": ""
+    },
+    {
+      "id": "ollama_local",
+      "name": "ollama (local embedding, loopback)",
+      "billing": "unknown",
+      "monthlyUsd": 0,
+      "variableCharges": false,
+      "evidence": ""
+    },
+    {
+      "id": "nexus_build_downloads",
+      "name": "build-time downloads (GitHub, Docker Hub, Debian, npm registry)",
+      "billing": "unknown",
+      "monthlyUsd": 0,
+      "variableCharges": false,
+      "evidence": ""
+    },
+    {
+      "id": "nexus_repository",
+      "name": "Nexus source repository",
+      "repository": "https://github.com/yohi/nexus.git",
+      "billing": "unknown",
+      "monthlyUsd": 0,
+      "variableCharges": false,
+      "evidence": ""
+    }
+  ]
+}

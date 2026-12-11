@@ -1,0 +1,19 @@
+# Tooling configuration only. Eternal's operator tooling is stdlib-only Python
+# and is not packaged or published.
+[tool.ruff]
+line-length = 140
+target-version = "py312"
+src = ["lib", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "S"]
+ignore = [
+  "S101",  # assert in tests
+  "S603",  # subprocess with constructed argv (never shell)
+  "S607",  # host tools resolved from the operator PATH
+  "S108",  # fixture temp paths in tests
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Fixtures intentionally create insecure modes and dummy hashes to test refusals.
+"tests/*" = ["S103", "S106", "E501"]

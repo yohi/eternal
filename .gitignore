@@ -25,3 +25,13 @@ secrets/
 # Local editor and operating system files
 .DS_Store
 *.swp
+# Eternal host-local files (live under /etc/eternal and /var/lib/eternal, never in Git)
+*.env
+!*.env.example
+*.admission.json
+registry.json
+tokens.json
+state.json
+# Python bytecode
+__pycache__/
+*.pyc

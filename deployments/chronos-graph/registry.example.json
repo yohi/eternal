@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "projects": ["eternal-synthetic"],
+  "credentials": [
+    {
+      "id": "client-a",
+      "principal": "opencode-a",
+      "token_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "project": "eternal-synthetic",
+      "tools": ["memory_save", "memory_search"],
+      "expires_at": "2027-03-31T00:00:00+00:00",
+      "revoked": false
+    }
+  ]
+}

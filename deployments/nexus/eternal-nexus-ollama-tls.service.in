@@ -1,0 +1,43 @@
+# Rendered by eternalctl. Local TLS wrapper for the Ollama embedding API.
+[Unit]
+Description=Eternal Nexus local Ollama TLS proxy
+Before=eternal-nexus.service
+PartOf=eternal-nexus.service
+
+[Service]
+Type=simple
+User=@PROXY_USER@
+Group=@PROXY_GROUP@
+UMask=0077
+ExecStart=@STUNNEL_BINARY@ @STUNNEL_CONFIG@
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+MemoryMax=128M
+CPUQuota=100%
+TasksMax=32
+
+# No [Install] section: Nexus owns this unit's lifecycle.

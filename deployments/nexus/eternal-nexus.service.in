@@ -1,0 +1,74 @@
+# Eternal deployment definition for Nexus Managed Remote (serve-remote).
+# Rendered by `bin/eternalctl nexus start` into /etc/systemd/system/eternal-nexus.service.
+# Upstream contract: yohi/nexus v3.0.0 docs/remote/eternal-integration-contract.md.
+# Placeholders are uppercase names wrapped in at-signs. Do not add NEXUS_* variables:
+# serve-remote refuses them.
+[Unit]
+Description=Eternal Nexus Managed Remote (workspace @WORKSPACE_ID@)
+Documentation=https://github.com/yohi/nexus/blob/v3.0.0/docs/remote/eternal-integration-contract.md
+After=network-online.target
+Wants=network-online.target
+After=eternal-nexus-ollama-tls.service
+BindsTo=eternal-nexus-ollama-tls.service
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+UMask=0077
+WorkingDirectory=@SERVICE_HOME@
+Environment=HOME=@SERVICE_HOME@
+Environment=PATH=/usr/bin:/bin
+Environment=NODE_EXTRA_CA_CERTS=@OLLAMA_CA_FILE@
+Environment=LANCEDB_LOG=off
+ExecStart=@RELEASE_DIR@/node/bin/node @RELEASE_DIR@/app/dist/bin/nexus.js serve-remote --config @REMOTE_CONFIG@
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=15
+# 75 = writer lease lost: needs an operator decision, never an automatic restart.
+RestartPreventExitStatus=75
+
+# Runtime no-egress: loopback only (Tailscale Serve proxy in, local Ollama out).
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+# Filesystem: everything read-only except the commit-bound storage, the
+# clone's .nexus witness directory and the private HOME (storage-ownership
+# coordination root under ~/.local/state).
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=@STORAGE_DIR@ @WITNESS_DIR@ @SERVICE_HOME@
+InaccessiblePaths=-/run/docker.sock -/var/run/docker.sock -/etc/eternal
+
+# Privilege hardening.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+
+# Resource limits.
+MemoryMax=@MEMORY_MAX@
+CPUQuota=@CPU_QUOTA@
+TasksMax=@TASKS_MAX@
+
+# Bounded, private logs (journald namespace with its own retention).
+LogNamespace=eternal-nexus
+
+# No [Install] section: the unit is never enabled. After a reboot the operator
+# runs `eternalctl nexus start`, which repeats preflight and admission.
