@@ -38,10 +38,10 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,21 +49,31 @@ from pathlib import Path
 DB_NAME = "memories.db"
 IMAGE_PREFIX = "sha256:"
 CONTAINER_NAME_PREFIX = "eternal-restore-accepted-"
-DEFAULT_DOCKER_HOST = "unix:///var/run/docker.sock"
+DEFAULT_DOCKER_HOST_PREFIX = "unix:///"
 DEFAULT_MEMORY_LIMIT = "6g"
 DEFAULT_CPUS = "4"
 DEFAULT_PIDS_LIMIT = "512"
 DEFAULT_READY_TIMEOUT = 300.0
-PROBE_PATH = "/tmp/eternal-restore-probe.json"
 CLIENT_SCRIPT_NAME = "chronosgraph_mcp.py"
 INNER_URL = "http://127.0.0.1:8765/mcp"
 RESTORED_UID = 10001
 RESTORED_GID = 10001
 RESTORED_MODE = 0o600
+MEMORY_LIMIT_PATTERN = r"\d+([bkmg])?"
+CPUS_PATTERN = r"\d+(\.\d+)?"
+PIDS_PATTERN = r"\d+"
 
 
 class RestoreError(Exception):
     """Verification or configuration error; exit code 2."""
+
+
+def _check_path_arg(name: str, value: Path | None) -> None:
+    """CLI paths must be absolute, without '..' components (operator-supplied)."""
+    if value is None:
+        return
+    if not value.is_absolute() or ".." in value.parts:
+        raise RestoreError(f"{name} must be an absolute path without '..' components")
 
 
 def _now() -> str:
@@ -247,7 +257,7 @@ def run_content_probe(
     marker: str,
     project: str,
     top_k: int,
-    token_stdin: bytes,
+    token: str,
     timeout: float,
 ) -> dict:
     module_dir = Path(__file__).resolve().parent
@@ -258,34 +268,28 @@ def run_content_probe(
     if not client_script.is_file():
         raise RestoreError("MCP client module not found next to this script")
     probe = json.dumps({"query": marker, "project": project, "top_k": top_k})
-    local_probe = Path(tempfile.gettempdir()) / f"restore-probe-{secrets.token_hex(4)}.json"
+    # The client script is copied into the container's private tmpfs /tmp; the
+    # token and the probe payload are piped over stdin, never via host files.
+    runner.run(["cp", str(client_script), f"{container_name}:/tmp/{CLIENT_SCRIPT_NAME}"])
+    result = runner.run(
+        [
+            "exec",
+            "-i",
+            container_name,
+            "/app/.venv/bin/python",
+            f"/tmp/{CLIENT_SCRIPT_NAME}",
+            "--url",
+            INNER_URL,
+            "--probe-stdin",
+            "--timeout",
+            str(int(timeout)),
+        ],
+        input_bytes=f"{token.rstrip()}\n{probe}\n".encode("utf-8"),
+    )
     try:
-        local_probe.write_text(probe, encoding="utf-8")
-        os.chmod(local_probe, 0o600)
-        runner.run(["cp", str(local_probe), f"{container_name}:{PROBE_PATH}"])
-        result = runner.run(
-            [
-                "exec",
-                "-i",
-                container_name,
-                "/app/.venv/bin/python",
-                f"/tmp/{CLIENT_SCRIPT_NAME}",
-                "--url",
-                INNER_URL,
-                "--token-stdin",
-                "--probe-file",
-                PROBE_PATH,
-                "--timeout",
-                str(int(timeout)),
-            ],
-            input_bytes=token_stdin,
-        )
-        try:
-            return json.loads(result.stdout.decode("utf-8", errors="replace"))
-        except json.JSONDecodeError:
-            raise RestoreError("in-container probe produced no valid JSON") from None
-    finally:
-        local_probe.unlink(missing_ok=True)
+        return json.loads(result.stdout.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        raise RestoreError("in-container probe produced no valid JSON") from None
 
 
 def evaluate_probe(probe: dict, memory_id: str) -> tuple[bool, str]:
@@ -357,14 +361,13 @@ def run_restore_acceptance(
         )
         health = wait_healthy(runner, container_name, ready_timeout)
         evidence["container"]["health"] = health
-        token_stdin = (token.rstrip("\n")  + "\n").encode("utf-8")
         probe = run_content_probe(
             runner,
             container_name=container_name,
             marker=marker,
             project=project,
             top_k=top_k,
-            token_stdin=token_stdin,
+            token=token,
             timeout=exec_timeout,
         )
         ok, detail = evaluate_probe(probe, memory_id)
@@ -397,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--token-stdin", action="store_true", help="read the token from stdin, one line")
     parser.add_argument("--d4-evidence", type=Path, required=True, help="D-4 evidence JSON holding the marker and memory id")
     parser.add_argument("--evidence-file", type=Path, required=True, help="machine-readable result (must not exist)")
-    parser.add_argument("--docker-host", default=DEFAULT_DOCKER_HOST, help="rootful daemon socket")
+    parser.add_argument("--docker-host", default=DEFAULT_DOCKER_HOST_PREFIX + "var/run/docker.sock", help="rootful daemon socket (unix:// only)")
     parser.add_argument("--ready-timeout", type=float, default=DEFAULT_READY_TIMEOUT)
     parser.add_argument("--exec-timeout", type=float, default=30.0)
     parser.add_argument("--top-k", type=int, default=10)
@@ -410,6 +413,26 @@ def main(argv: list[str] | None = None) -> int:
         token = args.token_file.read_text(encoding="utf-8").strip() if args.token_file else sys.stdin.readline().rstrip("\n")
         if not token:
             raise RestoreError("no token provided")
+        if not args.docker_host.startswith(DEFAULT_DOCKER_HOST_PREFIX) or len(args.docker_host) <= len(DEFAULT_DOCKER_HOST_PREFIX):
+            raise RestoreError("--docker-host must be a unix:// socket path")
+        for name, value, pattern in (
+            ("--memory-limit", args.memory_limit, MEMORY_LIMIT_PATTERN),
+            ("--cpus", args.cpus, CPUS_PATTERN),
+            ("--pids-limit", args.pids_limit, PIDS_PATTERN),
+        ):
+            if re.fullmatch(pattern, value) is None:
+                raise RestoreError(f"{name} does not match {pattern!r}")
+        for name, value in (
+            ("--backup", args.backup),
+            ("--manifest", args.manifest),
+            ("--restore-dir", args.restore_dir),
+            ("--live-data-dir", args.live_data_dir),
+            ("--credentials-dir", args.credentials_dir),
+            ("--d4-evidence", args.d4_evidence),
+            ("--evidence-file", args.evidence_file),
+            ("--token-file", args.token_file),
+        ):
+            _check_path_arg(name, value)
         code, _ = run_restore_acceptance(
             backup=args.backup,
             manifest=args.manifest,

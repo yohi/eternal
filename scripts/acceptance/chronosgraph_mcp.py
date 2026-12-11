@@ -241,6 +241,8 @@ def run(
     timeout: float = DEFAULT_TIMEOUT,
 ) -> tuple[int, dict]:
     """Run the acceptance suite; return (exit_code, evidence)."""
+    if endpoint[0] not in LOOPBACK_HOSTS:
+        raise AcceptanceError("endpoint must be a loopback address")
     checks: list[dict] = []
     marker = resume_marker if resume_marker else None
     saved = False
@@ -435,6 +437,16 @@ def run(
     return 0, evidence
 
 
+def _parse_probe(text: str) -> dict:
+    try:
+        probe = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise AcceptanceError("probe payload is not valid JSON") from None
+    if not isinstance(probe, dict) or not isinstance(probe.get("query"), str) or not probe["query"].strip():
+        raise AcceptanceError("probe payload must contain a non-empty 'query'")
+    return probe
+
+
 def run_probe(
     endpoint: tuple[str, int, str],
     token: str,
@@ -446,6 +458,8 @@ def run_probe(
     timeout: float,
 ) -> int:
     """Minimal initialize + search used inside an isolated restore container."""
+    if endpoint[0] not in LOOPBACK_HOSTS:
+        raise AcceptanceError("endpoint must be a loopback address")
     host, port, path = endpoint
     client = MCPClient(host, port, path, token, protocol, timeout)
     out: dict[str, object] = {"endpoint": path, "initialized": False, "status": None, "search": None}
@@ -518,20 +532,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--resume-marker", default=None, help="verify a previously saved marker instead of saving")
     parser.add_argument("--expected-memory-id", default=None, help="search result must match this memory id (resume verification)")
     parser.add_argument("--logs-file", type=Path, default=None, help="retained container logs checked for token/marker leakage (T13)")
-    parser.add_argument("--probe-file", type=Path, default=None, help="{query,project,top_k} JSON; minimal initialize+search, JSON result on stdout")
+    probe_group = parser.add_mutually_exclusive_group()
+    probe_group.add_argument("--probe-file", type=Path, default=None, help="{query,project,top_k} JSON; minimal initialize+search, JSON result on stdout")
+    probe_group.add_argument("--probe-stdin", action="store_true", help="token is the first stdin line and the probe JSON the remainder; JSON result on stdout")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="HTTP timeout in seconds")
     args = parser.parse_args(argv)
 
     try:
         endpoint = _parse_loopback_url(args.url)
         token = _read_token(args)
-        if args.probe_file is not None:
-            try:
-                probe = json.loads(args.probe_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise AcceptanceError(f"probe file unreadable or invalid JSON: {type(exc).__name__}") from None
-            if not isinstance(probe, dict) or not isinstance(probe.get("query"), str) or not probe["query"].strip():
-                raise AcceptanceError("probe file must contain a non-empty 'query'")
+        if args.probe_file is not None or args.probe_stdin:
+            if args.probe_stdin:
+                probe_text = sys.stdin.read()
+            else:
+                try:
+                    probe_text = args.probe_file.read_text(encoding="utf-8")
+                except OSError as exc:
+                    raise AcceptanceError(f"probe file unreadable: {type(exc).__name__}") from None
+            probe = _parse_probe(probe_text)
             return run_probe(
                 endpoint,
                 token,
