@@ -17,7 +17,7 @@ Eternal is the operations layer for independently developed AI agent products. T
 flowchart TD
     A[Authorized MCP clients] --> B[Private HTTPS ingress]
     B --> C[ChronosGraph remote interface]
-    B -. future .-> N[Nexus remote interface]
+    B --> N[Nexus remote interface]
     C --> D[Service-owned local persistence]
     N --> W[Authorized workspace runtime]
     W --> I[Workspace-local source and index]
@@ -36,7 +36,7 @@ Proposed, not approved for provisioning. Prefer one existing operator-owned Linu
 | --- | --- |
 | Environment | Isolated personal pilot, no production or company data, no migration of an existing memory store |
 | Runtime | One container built from the selected immutable ChronosGraph source and upstream Dockerfile; Compose using the upstream reference as a starting point |
-| Access | Private LAN HTTPS as the first candidate; an existing approved Tailscale network can be considered for off-LAN clients after eligibility verification |
+| Access | Loopback publish behind Tailscale Serve HTTPS on the existing tailnet (implemented; plan eligibility, ACL and exposure still require Owner evidence and approval). Private LAN HTTPS remains an unimplemented alternative |
 | Authentication | Upstream static scoped Bearer credentials, one project per credential; OpenCode 2.4.2 is the first client candidate |
 | Storage | Dedicated SQLite database on host-local persistent filesystem, graph enabled, in-memory cache; no shared network filesystem |
 | Embedding | Upstream pinned local ruri-v3-310m, 768 dimensions; offline runtime, no paid API or external fallback |
@@ -52,13 +52,14 @@ Proposed, not approved for provisioning. Prefer one existing operator-owned Linu
 
 - **Upstream capability: RELEASED.** The original pilot records Stage A (SDK), Stage B (application/container integration), and Stage C (actual OpenCode 2.4.2) as passed. Two independent client sessions using distinct credentials shared synthetic memory after session termination and server restart. Offline container execution, credential revocation, backup and isolated restore are recorded. The record is not a new run against every release; Claude Code remains NOT_RUN. The latest v3.3.1 commit has successful build/publish and CodeQL checks but a failed [SonarCloud Scan step](https://github.com/yohi/chronos-graph/actions/runs/48502036049); do not claim fully green CI. Its exact failure cause is unverified here.
 - **Artifact: CANDIDATE_IDENTIFIED, NOT_ADMITTED.** v3.3.1 is the proposed source baseline. Pin the full commit, base digest, locked dependencies and model revision per upstream, record the built image digest and verify provenance. Upstream pilot measured 10.4 GB expanded / 3.5 GB content, so confirm disk capacity and resource limits. No registry-published remote image is assumed.
-- **Host/access/client: UNVERIFIED.** Select exact host, private endpoint, TLS trust, Host/Origin allowlists, local volume permissions (UID/GID 10001), dedicated credentials directory and authorized synthetic project. Validate selected client headers and configuration (OpenCode 2.4.2 `mcp.servers`, `protocol: "legacy"`, `oauth: false` per upstream). Private LAN HTTPS remains a candidate; Tailscale may be considered after its eligibility and configuration are verified.
+- **Host/access/client: UNVERIFIED.** Select exact host, private endpoint, TLS trust, Host/Origin allowlists, local volume permissions (UID/GID 10001), dedicated credentials directory and authorized synthetic project. Validate selected client headers and configuration (OpenCode 2.4.2 `mcp.servers`, `protocol: "legacy"`, `oauth: false` per upstream). The implemented ingress is Tailscale Serve to the loopback port; its plan eligibility, ACL and Host header behaviour are unverified.
 - **Cost/security/data: UNVERIFIED.** Verify host capacity, billing terms, approved build/model download destinations, runtime no-egress enforcement, secret handling and bounded sanitized logs. Review the documented SDK advisory mitigations, possible late-created library logger bypass, non-idempotent save timeouts and forced termination limits. Keep this pilot synthetic-only; real-data admission requires separate authorization and evidence.
-- **Eternal Stage D: NOT_RUN.** No deployment definition, infrastructure, client configuration, credential, project or persistent volume has been created by this update.
+- **Eternal deployment definition: IMPLEMENTED, OFFLINE-VERIFIED.** [deployments/chronos-graph](../deployments/chronos-graph/) and `bin/eternalctl` implement the Compose deployment, preflight, admission, credentials, backup/restore, upgrade/rollback, egress guard and ingress checks ([runbook](operations/chronos-graph.md), [verification record](verification.md)).
+- **Eternal Stage D: NOT_RUN.** No artifact has been built and no infrastructure, client configuration, credential, project or persistent volume has been created.
 
 ### Pilot verification and decision
 
-With the upstream capability now released, and after separate Owner authorization, implement a service-specific deployment definition that satisfies the admission fields in [SPEC.md](../SPEC.md#32-deployment-admission). Use a disposable isolated fixture volume first.
+The service-specific deployment definition now exists ([SPEC §5](../SPEC.md#5-deployment-implementation)). After separate Owner authorization for the exact host and actions, follow the [runbook](operations/chronos-graph.md) with a disposable isolated fixture volume first.
 
 | Check | Required observation before expanding usage |
 | --- | --- |
@@ -78,7 +79,7 @@ The upstream [Nexus v3.0.0 release](https://github.com/yohi/nexus/releases/tag/v
 
 The first Nexus pilot is one dedicated read-only clone at one separately Owner-approved commit, with independent derived index storage and scoped static Bearer credentials. The private access reference is Tailscale Serve to the separate loopback-only `serve-remote` command. Funnel and public ingress are excluded; the generic provider candidates below do not override the Nexus contract. A Global Manager or shared runtime optimization is not needed. See [SPEC §4.2](../SPEC.md#42-nexus) for Eternal's obligations and the upstream contract for exact runtime and filesystem requirements.
 
-Operator-side verification includes the non-root execution identity, read-only tracked source and Git object store, writable private witness directory, commit-bound storage, local embedding, startup/readiness and denial paths, log retention and approved client secret headers. Verify billing and authorization before any live operation. [Nexus #392](https://github.com/yohi/nexus/issues/392) and [Eternal #2](https://github.com/yohi/eternal/issues/2) track the remaining work; neither is deployment authorization. ChronosGraph remains the first deployment candidate.
+Eternal implements this as a hardened systemd unit ([deployments/nexus](../deployments/nexus/), [runbook](operations/nexus.md)) because the loopback-only listener, passwd-HOME coordination root and read-only clone with a writable witness map directly to host systemd controls. Operator-side verification includes the non-root execution identity, read-only tracked source and Git object store, writable private witness directory, commit-bound storage, local embedding, startup/readiness and denial paths, log retention and approved client secret headers. Verify billing and authorization before any live operation. [Nexus #392](https://github.com/yohi/nexus/issues/392) and [Eternal #2](https://github.com/yohi/eternal/issues/2) track the remaining work; neither is deployment authorization. ChronosGraph remains the first deployment candidate.
 
 ## Provider choices
 
@@ -96,8 +97,8 @@ Do not create new subscriptions or cloud resources to settle architecture questi
 ## Incremental adoption and stop point
 
 1. The common hosting contract is merged; both upstream remote pilots and versioned deployment interfaces are released. Accept the refreshed integration status without treating it as deployment approval.
-2. If separately authorized, create the minimum ChronosGraph deployment definition, select the exact target and immutable artifact, and establish the applicable admission evidence before live provisioning.
+2. Deployment definitions for both services are implemented; selected offline checks are recorded for Issue #2. Broad verification is not established. Next, the Owner selects the exact target host, approves artifact build destinations and records billing evidence before any live provisioning.
 3. With separate environment-specific authorization, run the bounded synthetic ChronosGraph pilot and record the results. Then integrate Nexus against its released contract and [#392](https://github.com/yohi/nexus/issues/392) pre-rollout conditions, with separate authorization.
 4. Abstract shared infrastructure only when a concrete reuse need is demonstrated. No automatic migration of Scribe, OCTG, monitoring or AI Gateway projects.
 
-This documentation alignment stops at the Owner decision. It does not authorize deployment implementation, configuration changes, exposure, secret creation, live deployment, billing changes or further tasks. Related: [Eternal #2](https://github.com/yohi/eternal/issues/2).
+This implementation stops at the Owner decision. It does not authorize artifact builds, configuration changes on any host, exposure, secret creation, live deployment, billing changes or further tasks. Related: [Eternal #2](https://github.com/yohi/eternal/issues/2).

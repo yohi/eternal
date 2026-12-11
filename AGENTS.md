@@ -22,4 +22,4 @@ Read [SPEC.md](SPEC.md) and [policies/cost-policy.yaml](policies/cost-policy.yam
 
 ## Current state
 
-Scaffold only. No runnable deployment or verified infrastructure exists in this repository. Do not create placeholder resources merely to make a validation pass.
+Deployment definitions for ChronosGraph (`deployments/chronos-graph`, Docker Compose), Nexus (`deployments/nexus`, systemd) and the stdlib-only `bin/eternalctl` exist. The focused tests listed in `docs/verification.md` are the only checks reported as run for this correction; `make test`, `make test-root` and `make lint` are `NOT_RUN`. Broad test coverage, root-mode behavior and lint remain unverified. Nothing is deployed, no artifact is built and no live infrastructure is verified; see `docs/verification.md`. Keep upstream contracts authoritative, never weaken fail-closed checks to make a validation pass, and do not create placeholder resources.
