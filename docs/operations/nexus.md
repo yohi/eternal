@@ -23,6 +23,36 @@ The contract requires a loopback-only listener reached by Tailscale Serve on the
 | Limits | `MemoryMax=8G`, `CPUQuota=400%`, `TasksMax=512` (externalized); upstream request limits only lowered |
 | Logs | journald namespace `eternal-nexus` (200 MiB, 14 days by default); `indexer.log*` rotated by Nexus |
 
+## Local Ollama TLS proxy
+
+Nexus does not connect to Ollama's HTTP endpoint directly. A dedicated `stunnel` service terminates verified TLS on loopback and forwards to the local Ollama HTTP listener:
+
+```text
+Nexus systemd service
+    | HTTPS 127.0.0.1:11435
+    v
+stunnel (eternal-nexus-proxy)
+    | HTTP 127.0.0.1:11434
+    v
+Local Ollama
+```
+
+Before `prepare`, an Owner-approved host setup must provide:
+
+- `stunnel` on `PATH`, plus the existing dedicated non-root `eternal-nexus` service account and a separate non-root `eternal-nexus-proxy` account with its own primary group. The proxy must not share the Nexus service identity.
+- Local Ollama listening only on `127.0.0.1:11434`, with the configured embedding model already present. Obtaining a model is a separate Owner-approved download.
+- The host-local configuration and admission record, including approval for the exact action and network destination where required. `prepare` requires the `prepare` action plus `network.egressApproved: true`, the configured repository in `network.approvedRepositories`, and matching `nexus_repository` billing evidence. It also checks the approved workspace commit. `install-release` separately requires `build` admission, approval of the pinned release, `build.egressApproved: true` and `nexus_build_downloads` evidence. See [SPEC §5.2](../../SPEC.md#52-admission-and-fail-closed-rules) for evaluated fields and dependency rules.
+
+`prepare` creates `<base>/config/` and `<base>/proxy/`, but it does not create or install TLS material. After `prepare`, the Owner must place:
+
+| Path | Required owner/group and mode | Contents and access |
+| --- | --- | --- |
+| `<base>/config/ollama-ca.pem` | `root:<Nexus service group>`, `0440` | CA certificate trusted to sign the proxy server certificate; readable by Nexus |
+| `<base>/proxy/` | `root:<proxy service group>`, `0750` | Proxy-only directory created by `prepare` |
+| `<base>/proxy/ollama-server.pem` | `root:<proxy service group>`, `0640` | PEM server certificate/chain followed by its private key; readable by the proxy, not by the Nexus service user |
+
+The server certificate must be valid for the IP identity `127.0.0.1` (an IP Subject Alternative Name), and its chain must validate against `ollama-ca.pem`. Keep the proxy and Nexus groups separate so Nexus cannot read the private key and the proxy can traverse `proxy/` and read its bundle. Eternal's preflight checks the file formats, exact ownership/modes, account separation and user readability; the live HTTPS probe checks the CA trust and IP identity.
+
 ## #392 pre-rollout mapping
 
 | #392 item | Eternal mechanism | State |
@@ -35,20 +65,28 @@ The contract requires a loopback-only listener reached by Tailscale Serve on the
 
 ## 1. Host preparation (Owner, root)
 
+Install `stunnel` through the host's approved package source, and create both service identities before running `prepare`. For example:
+
 ```bash
 useradd --system --home-dir /var/lib/eternal-nexus --create-home --shell /usr/sbin/nologin eternal-nexus
 chmod 0700 /var/lib/eternal-nexus
+useradd --system --user-group --no-create-home --shell /usr/sbin/nologin eternal-nexus-proxy
 install -m 0600 deployments/nexus/service.env.example /etc/eternal/nexus.env
 install -m 0600 deployments/nexus/admission.template.json /etc/eternal/nexus.admission.json
 ```
 
-Set the workspace, repository, approved commit and Tailscale name; the example deliberately fails validation until placeholders are replaced. Pull the embedding model into the local Ollama beforehand (an Owner action with its own download approval).
+Set the workspace, repository, approved commit and Tailscale name; the example deliberately fails validation until placeholders are replaced. Ensure local Ollama is already listening on `127.0.0.1:11434` and the configured model is present (an Owner action with its own download approval). Have the CA and IP-SAN server certificate/private-key bundle issued or supplied through the Owner-approved certificate process; do not place either private key in Git.
 
 ## 2. Install the release and prepare the workspace
 
 ```bash
 bin/eternalctl nexus install-release    # build admission; refuses to overwrite an installed release
-bin/eternalctl nexus prepare            # install admission; directories, clone, witness, rendered configs
+bin/eternalctl nexus prepare            # prepare admission plus repository/network approval
+```
+
+After `prepare` creates the destination directories, install the Owner-provided certificate files with the exact ownership and modes in the table above. Then continue:
+
+```bash
 bin/eternalctl nexus tokens add --id laptop   # credentials admission; SHA-256 from stdin
 bin/eternalctl nexus preflight
 ```
@@ -60,11 +98,15 @@ Generate tokens with the installed release in a network-less shell, for example 
 ```bash
 bin/eternalctl nexus start
 bin/eternalctl nexus status
+bin/eternalctl nexus preflight --check-ollama
+bin/eternalctl nexus admission-check --action ingress
 bin/eternalctl nexus ingress plan     # tailscale serve --bg --https=443 http://127.0.0.1:9300
 bin/eternalctl nexus ingress check
 ```
 
-`start` renders the unit and journald namespace, reloads systemd, starts the unit and waits for `/ready` (initial indexing can take long; default 30 minutes). A latched `SOURCE_MISMATCH`, `INDEX_MISMATCH` or `SOURCE_CHANGED` aborts immediately: investigate before restarting.
+`start` writes the TLS proxy config and both units, reloads systemd, starts the proxy, and polls verified HTTPS `/api/tags` at `127.0.0.1:11435` until the configured model is available before starting Nexus. It then waits for Nexus `/ready` (initial indexing can take long; default 30 minutes). A failed Ollama probe fails closed and stops the proxy; failure to start the Nexus unit also stops the proxy. A later Nexus readiness failure is reported without automatic rollback. A latched `SOURCE_MISMATCH`, `INDEX_MISMATCH` or `SOURCE_CHANGED` aborts immediately: investigate before restarting.
+
+The `admission-check --action ingress` command explicitly evaluates the ingress action but does not enforce the manual Tailscale operation. `ingress plan` only prints a command; it does not run it or evaluate admission. Only after the separate Owner approval and passing admission check may the Owner run the printed Tailscale Serve command manually. `ingress check` is read-only verification of the configured path and Funnel state.
 
 ## Commit update, upgrade and rollback
 
@@ -72,7 +114,7 @@ bin/eternalctl nexus ingress check
 - Release: install it, set `NX_RELEASE`, admit it, then `bin/eternalctl nexus upgrade --release <sha>`.
 - Rollback: set both values to the previous pair recorded in `state.json`, then `bin/eternalctl nexus rollback`. Its existing storage (bound to that pair) is reused.
 
-Removing obsolete storage roots or rebuilding an index is a manual, Owner-approved operation; Eternal never deletes them.
+`update-commit` requires the `update_commit` action, the exact approved release and workspace commit, `network.egressApproved: true`, the configured repository in `network.approvedRepositories`, and matching `nexus_repository` billing evidence. Removing obsolete storage roots or rebuilding an index is a manual, Owner-approved operation; Eternal never deletes them.
 
 ## Tokens, backup and restore
 

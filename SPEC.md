@@ -101,9 +101,26 @@ This section is normative for the operator tooling in `bin/eternalctl` and `depl
 
 ### 5.2 Admission and fail-closed rules
 
-- Every state-changing action evaluates the host-local admission record against [policies/cost-policy.yaml](policies/cost-policy.yaml) first (§3.2 fields in machine-checkable form). Missing or inconsistent evidence, unknown or variable billing, a policy-denied provider, an unlisted action or artifact, non-synthetic data, Funnel/public exposure or a policy that no longer parses to the enforced invariants denies the action. Fixed subscriptions require Owner approval and must fit the budget. Cloudflare Tunnel is denied for Nexus regardless of policy candidates.
+- A CLI operation evaluates admission only when its implementation calls the admission evaluator. The action mapping is:
+
+  | CLI operation | Admission action |
+  | --- | --- |
+  | ChronosGraph `build` | `build` |
+  | ChronosGraph `start`, `restart`, `upgrade`, `rollback` | `start`, `restart`, `upgrade`, `rollback` respectively |
+  | ChronosGraph `egress-guard apply` | `start` |
+  | ChronosGraph `restore`, `restore-check` | `restore` |
+  | ChronosGraph `credentials init/add/revoke/remove` | `credentials` |
+  | Nexus `install-release` | `build` |
+  | Nexus `prepare` | `prepare` |
+  | Nexus `update-commit` | `update_commit` |
+  | Nexus `start`, `restart`, `upgrade`, `rollback`, `restore` | `start`, `restart`, `upgrade`, `rollback`, `restore` respectively |
+  | Nexus `tokens add/remove` | `credentials` |
+
+  `admission-check --action <action>` explicitly evaluates the supplied action and is diagnostic; it does not authorize later work or make another operation run admission. `stop`, `status`, `health`, `preflight`, `backup`, `verify-backup`, credential/token validation, `egress-guard check`, and both ingress subcommands do not evaluate admission. This exception means only that the admission evaluator is not called: it does not waive required root privileges, configuration, files, host tools, service state or other operation preconditions, and it does not guarantee success.
+- Each operation that does evaluate admission checks the host-local record against [policies/cost-policy.yaml](policies/cost-policy.yaml) (§3.2 fields in machine-checkable form). Missing or inconsistent evidence, unknown or variable billing, a policy-denied provider, an unlisted action or artifact, non-synthetic data, Funnel/public exposure or a policy that no longer parses to the enforced invariants denies the action. Fixed subscriptions require Owner approval and must fit the budget. Cloudflare Tunnel is denied for Nexus regardless of policy candidates.
+- Nexus `prepare` and `update-commit` additionally require `network.egressApproved: true`, `network.approvedRepositories` to contain the configured repository URL, and the `nexus_repository` dependency entry's `repository` value to match that URL. That required dependency must include acceptable billing, non-empty billing evidence, `variableCharges: false`, a valid monthly amount, and any required provider/fixed-subscription approval; the required `host_compute` dependency is checked as well. The Owner-approved action and workspace commit are also checked. `update-commit` additionally checks the configured Nexus release; `prepare` does not pass a release to admission. `install-release` separately checks the exact pinned release with action `build`, `build.egressApproved: true`, and the `nexus_build_downloads` dependency evidence.
 - Preflight runs before every start and refuses on any failure: host identity, ownership and modes, local filesystem type (ext4, xfs, btrfs, zfs), free capacity, credential/token file validity, runtime egress guard, clone and storage invariants and required host tools. Missing tools are failures, not skips.
-- Stopping, status, health and backup never require admission. Nothing restarts at boot without preflight; there is no automatic rollout, rollback, paid fallback or destructive recovery.
+- Nothing restarts at boot without preflight; there is no automatic rollout, rollback, paid fallback or destructive recovery.
 
 ### 5.3 ChronosGraph
 
@@ -113,9 +130,27 @@ Docker Compose from the upstream Dockerfile and reference composition. The image
 
 A hardened systemd unit runs the pinned release built with `npm ci` in an isolated build and installed root-owned and read-only with its own Node.js and a verified tree digest. The service user is dedicated, non-root, with a private HOME outside `/home` and `/root`. The clone is owned by another user, read-only to the service, clean, at the approved commit, without forbidden local Git keys, with a service-owned `0700` `.nexus` witness excluded from Git. Storage is `<workspace>-<release12>-<commit12>`, so any commit or release change uses a fresh storage root and rollback reuses the matching bound root; storage is never deleted. The unit sets only `HOME`, `PATH=/usr/bin:/bin` and `LANCEDB_LOG=off`; it uses `ProtectSystem=strict` with writable storage, witness and HOME only, `IPAddressDeny=any`/`IPAddressAllow=localhost`, no capabilities, resource limits and a journald namespace with bounded retention. Exit status 75 (lost writer lease) is never restarted automatically.
 
+Nexus reaches local Ollama only through a dedicated `stunnel` TLS proxy:
+
+```text
+Nexus systemd service
+    | HTTPS 127.0.0.1:11435 (verified against the configured CA and IP identity)
+    v
+eternal-nexus-ollama-tls.service (eternal-nexus-proxy; stunnel)
+    | HTTP 127.0.0.1:11434
+    v
+Local Ollama
+```
+
+`stunnel` and the distinct, non-root `eternal-nexus-proxy` account are required host prerequisites; Eternal does not install either. The proxy listens and connects only on IPv4 loopback and requires TLS 1.2 or later. The operator must arrange a server certificate valid for IP address `127.0.0.1`, signed by the CA trusted for this proxy, and a PEM bundle containing the server certificate (and any needed chain) followed by its private key. The proxy bundle is not readable by the Nexus service user; the proxy account must be able to read it. The Nexus service account must be able to read the CA file.
+
+`prepare` creates the `config/` and `proxy/` directories but does not create TLS material. After `prepare`, place the CA certificate at `<base>/config/ollama-ca.pem` as `root:<Nexus service group>` mode `0440`; place the server certificate bundle at `<base>/proxy/ollama-server.pem` as `root:<proxy service group>` mode `0640`. The `proxy/` directory is `root:<proxy service group>` mode `0750`. Preserve these separate group boundaries so the Nexus process cannot read the private key and the proxy process can traverse its directory and read the bundle. The generated Nexus unit sets `NODE_EXTRA_CA_CERTS` to the CA file; the verified HTTPS probe also uses that CA and connects to `127.0.0.1`, so the certificate must match that IP identity. Preflight checks `stunnel`, account separation, certificate parsing, ownership/modes and user readability.
+
+At start, Eternal writes the proxy and Nexus unit/configuration, reloads systemd, starts the TLS proxy, then polls the verified HTTPS `/api/tags` endpoint for the configured Ollama model before starting Nexus. A failed Ollama verification fails closed and stops the proxy; failure to start the Nexus unit after a successful probe also stops the proxy. Nexus readiness is then checked separately; a readiness failure is reported without automatic rollback.
+
 ### 5.5 Ingress
 
-Both services listen on loopback. Private HTTPS uses Tailscale Serve to the loopback port (Nexus on 443 because `externalHost` accepts only the bare host or port 443; ChronosGraph on 8443 with exact Host allow-list entries). Eternal prints the Serve command for the Owner and verifies the mapping and disabled Funnel read-only; an unavailable Tailscale CLI is UNKNOWN, never success.
+Both services listen on loopback. Private HTTPS uses Tailscale Serve to the loopback port (Nexus on 443 because `externalHost` accepts only the bare host or port 443; ChronosGraph on 8443 with exact Host allow-list entries). `ingress plan` prints a command for an Owner to run manually; `ingress check` checks the configured Serve mapping and disabled Funnel read-only. Neither operation invokes admission or runs/controls the manual Tailscale command. Before actual exposure, the Owner must approve the exact private ingress and separately obtain a passing `admission-check --action ingress`; that check is a decision aid, not a technical gate around the manual command. An unavailable Tailscale CLI is UNKNOWN, never success.
 
 ## 6. Acceptance boundary
 

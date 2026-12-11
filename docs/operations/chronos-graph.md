@@ -53,7 +53,7 @@ Every change writes a temporary file in the same directory, fsyncs, sets `root:1
 ## 4. Start (needs `start` admission)
 
 ```bash
-bin/eternalctl chronos-graph egress-guard apply     # root; re-run after every reboot
+bin/eternalctl chronos-graph egress-guard apply     # root; Admission action: start; re-run after every reboot
 bin/eternalctl chronos-graph preflight
 bin/eternalctl chronos-graph start --image sha256:<admitted-image-id>
 bin/eternalctl chronos-graph status
@@ -61,13 +61,16 @@ bin/eternalctl chronos-graph status
 
 `start` verifies that the local tag resolves to the admitted image ID, runs `docker compose up --no-build --pull never`, confirms the running container uses that image (otherwise it stops it) and waits for `/readyz`.
 
-## 5. Private ingress (needs `ingress` admission)
+## 5. Private ingress (Owner-gated manual operation)
 
 ```bash
+bin/eternalctl chronos-graph admission-check --action ingress
 bin/eternalctl chronos-graph ingress plan    # prints: tailscale serve --bg --https=8443 http://127.0.0.1:8765
-# Owner runs the printed command, then sets CHRONOS_INGRESS_HOSTS=<node>.<tailnet>.ts.net:8443 and restarts.
+# Only after Owner approval and a passing admission check, the Owner runs the printed command manually.
 bin/eternalctl chronos-graph ingress check
 ```
+
+`admission-check --action ingress` is an explicit decision check. `ingress plan` and `ingress check` are read-only and do not evaluate or enforce admission; Eternal does not run or control the manual Tailscale Serve command. Before exposing the service, obtain Owner approval for the exact private ingress and a passing admission check. Funnel remains prohibited.
 
 Clients use `https://<node>.<tailnet>.ts.net:8443/mcp` with TLS verification and `Authorization: Bearer` from their environment. For OpenCode 2.4.2 use the upstream `mcp.servers` form with `oauth: false` and `protocol: "legacy"`. Client configuration belongs to dotfiles-ai and is not changed here.
 
@@ -80,6 +83,16 @@ bin/eternalctl chronos-graph verify-backup /var/lib/eternal/chronos-graph/backup
 
 While running, the upstream `context-store-remote backup` command uses the SQLite online backup API inside the container. When stopped, Eternal uses the same API offline. Each backup is `root 0600` with a manifest (SHA-256, size, applied migrations, source image). An integrity check runs on the copy.
 
+Restore is a separate, Owner-approved recovery workflow. It has distinct checks; none alone proves that the restored memory contents are usable:
+
+1. `verify-backup` checks the manifest, checksum, database integrity and recorded schema.
+2. `restore` (`restore` admission action) creates a copy in an empty, isolated target outside the live data directory, backup directory and Git tree.
+3. `restore-check` (also `restore` admission action) starts the selected admitted artifact against that copy with `--network none`, waits for the container health state, and stops/cleans up the check container.
+4. Actual synthetic-memory search/content verification is a separate test. `restore-check` does not run an MCP client or verify memory contents, and its temporary container is stopped and removed; a client cannot connect to it after the command returns.
+5. Switching `CHRONOS_DATA_DIR` to the prepared copy is a separate explicit Owner action, after the required validation and approval. Retain the previous directory for non-destructive rollback.
+
+The current Eternal CLI has no command that performs the separate MCP content check against the isolated restore container. Do not claim that check passed or invent a command. If content verification is required, use a separately approved isolated procedure; otherwise record it as `NOT_VERIFIED` and do not treat the restore as a proven recovery. This residual recovery-verification gap does not, by itself, prevent the initial synthetic-data Pilot; it does not establish recovery readiness or authorize real data.
+
 Restore never touches the live directory:
 
 ```bash
@@ -87,7 +100,7 @@ bin/eternalctl chronos-graph restore --backup <file>.db --target-dir /var/lib/et
 bin/eternalctl chronos-graph restore-check --target-dir /var/lib/eternal/chronos-graph/restore-<date>
 ```
 
-`restore` refuses a non-empty target, a target inside the live or backup directory, a checksum mismatch and a backup whose schema is newer than the current artifact. It sets `10001:10001`, `0600`/`0700`. `restore-check` starts the current image with `--network none` on the restored copy and waits for a healthy state. Verify a synthetic memory with `memory_search`, then switch `CHRONOS_DATA_DIR` and `start` only as an explicit Owner action. The previous directory is retained.
+`restore` refuses a non-empty or unsafe target, a checksum mismatch and a backup whose schema is newer than the current artifact. It sets `10001:10001`, `0600`/`0700`. `restore-check` validates the selected image/schema and target, then starts the immutable image with `--network none`, waits for health and cleans up the container. Successful readiness is not evidence that `memory_search` can retrieve the expected content.
 
 ## Upgrade and rollback
 
