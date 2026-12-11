@@ -3,24 +3,40 @@
 
 Runbook: docs/operations/chronos-graph.md. Upstream contract:
 https://github.com/yohi/chronos-graph/blob/v3.3.1/docs/remote-mcp.md
+(pinned upstream commit 6f9ed86f2b157e8cfb86287934b458a36624f26f).
 
 Safety rules implemented by this script (see the runbook section
 "Local pilot tooling"):
 
 - stdlib-only; talks to the loopback HTTP endpoint of the admitted service;
-- the Bearer token is read from a protected file or stdin, never from argv,
-  logs, stored payloads or evidence files;
-- writes happen only for the project the credential is bound to and only
-  once per run with ``--allow-write`` plus an ``--evidence-dir``; the marker
-  and the run state are recorded in the evidence file *before* the save is
-  attempted;
-- a timed-out or interrupted save is recorded as an unknown outcome and is
-  never retried; resume verifies state by searching for the marker
-  (--resume-marker, optionally --expected-memory-id);
-- evidence goes into a fresh directory; an existing non-empty evidence
-  directory is refused (never overwritten; recovery runbook section 11);
-- responses are size-capped; only bounded extracts (memory id, match counts,
-  exact-match flags) are kept; embeddings and full payloads are not printed;
+- the Bearer token is read from a 0600 regular file owned by the invoking
+  user, or from stdin — never from argv, logs, stored payloads or evidence;
+- runs are restricted to the synthetic pilot project (``eternal-synthetic``);
+  a fixed out-of-scope project name is only used for the read-only refusal
+  test and is never saved to;
+- writes happen only with ``--allow-write`` plus an ``--evidence-dir``, and
+  only after the read-only gates (health, denials, initialization, stateless,
+  tool set, cross-project refusal) have passed; ``--allow-write`` and
+  ``--resume-marker`` are mutually exclusive;
+- before the save the marker is persisted to evidence and a search must show
+  the marker absent (duplicate-marker check); then the save runs exactly
+  once and is never retried;
+- save outcomes follow the contract classes: CONFIRMED only when the
+  upstream save response is ``{"saved": 1, "results": [...]}`` with a valid
+  JSON-RPC 2.0 response; REJECTED for tool errors that guarantee no write
+  (unknown_tool, invalid_arguments, forbidden, project_not_authorized,
+  busy); UNKNOWN_OUTCOME for timeouts, disconnects and malformed or unclear
+  responses (including tool errors without a non-write guarantee, such as
+  ``timeout`` or ``internal_error``). An unknown outcome is never retried;
+- the memory id is recorded only from an independent client's search
+  (exactly one exact-content match carrying a ``memory_id``); save
+  responses are never parsed for ids;
+- server response text is never copied into evidence; only bounded truth
+  values (status codes, flags, counts) are recorded;
+- evidence directories are created 0700 and their files 0600 (atomic
+  writes with fsync); a non-empty or existing evidence directory is refused
+  (never overwritten; recovery runbook section 11);
+- responses are size-capped; embeddings and full payloads are not printed;
 - this script never touches Docker, the live database, credentials or
   admission records.
 
@@ -30,8 +46,9 @@ Modes:
 - ``--allow-write``: adds one ``memory_save`` and an independent-client
   exact-match search (T10/T11);
 - ``--resume-marker``: search-only verification of a previously saved marker;
-- ``--probe-file``: minimal initialize + search used by the isolated restore
-  acceptance; prints one machine-readable JSON object to stdout.
+- ``--probe-file``/``--probe-stdin``: minimal initialize + initialized
+  notification + search used by the isolated restore acceptance; prints one
+  machine-readable JSON object to stdout.
 """
 
 from __future__ import annotations
@@ -39,24 +56,40 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import math
+import os
 import secrets
+import stat as stat_module
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from urllib.parse import urlsplit
 
 PROTOCOL_DEFAULT = "2025-11-25"
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26")
 EXPECTED_TOOLS = frozenset({"memory_save", "memory_search"})
+ALLOWED_PROJECTS = frozenset({"eternal-synthetic"})
 OUT_OF_SCOPE_PROJECT = "eternal-synthetic-out-of-scope"
 MAX_BODY_BYTES = 2_000_000
-DEFAULT_TIMEOUT = 15.0
+DEFAULT_TIMEOUT = 45.0  # the upstream request timeout is 30 s; this covers it plus observed latency
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+JSONRPC_VERSION = "2.0"
+TOKEN_FILE_MODE = 0o600
+
+# Upstream fixed tool-error codes (dispatch.py ERROR_CODES). Codes that prove
+# no write happened (a refusal before or without any persisted memory):
+REJECT_TOOL_CODES = frozenset({"unknown_tool", "invalid_arguments", "forbidden", "project_not_authorized", "busy"})
+
+# Save outcome classes (task ETERNAL_PR9_ACCEPTANCE_CONTRACT_CORRECTION, F-106).
+NOT_ATTEMPTED = "NOT_ATTEMPTED"
+ATTEMPTED = "ATTEMPTED"
+CONFIRMED = "CONFIRMED"
+REJECTED = "REJECTED"
+UNKNOWN_OUTCOME = "UNKNOWN_OUTCOME"
 
 PASS = "PASS"
 FAIL = "FAIL"
-UNKNOWN = "UNKNOWN_OUTCOME"
 SKIPPED = "SKIPPED"
 
 
@@ -65,7 +98,31 @@ class AcceptanceError(Exception):
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
+
+
+def _validate_timeout(timeout: float) -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise AcceptanceError("timeout must be a finite positive number of seconds")
+    return float(timeout)
+
+
+def _read_token_file(path: Path) -> str:
+    """Read the token only from a 0600 regular file owned by the invoking user."""
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise AcceptanceError(f"token file unreadable: {type(exc).__name__}") from None
+    if not stat_module.S_ISREG(info.st_mode):
+        raise AcceptanceError("token file must be a regular file (no symlinks or special files)")
+    if info.st_uid != os.getuid():
+        raise AcceptanceError("token file must be owned by the invoking user")
+    if info.st_mode & 0o777 != TOKEN_FILE_MODE:
+        raise AcceptanceError("token file must have mode 0600 (read/write for the owner only)")
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise AcceptanceError(f"token file unreadable: {type(exc).__name__}") from None
 
 
 class MCPClient:
@@ -77,7 +134,7 @@ class MCPClient:
         self.path = path
         self.token = token
         self.protocol = protocol if protocol in SUPPORTED_PROTOCOLS else PROTOCOL_DEFAULT
-        self.timeout = timeout
+        self.timeout = _validate_timeout(timeout)
         self._next_id = 0
 
     def request(
@@ -92,11 +149,13 @@ class MCPClient:
         override_host: str | None = None,
     ) -> tuple[int, dict | list | None, dict[str, str]]:
         self._next_id += 1
-        body_obj: dict = {"jsonrpc": "2.0", "method": method}
+        body_obj: dict = {"jsonrpc": JSONRPC_VERSION, "method": method}
         if params is not None:
             body_obj["params"] = params
+        expected_id: int | None = None
         if not notification:
-            body_obj["id"] = self._next_id
+            expected_id = self._next_id
+            body_obj["id"] = expected_id
         extra: dict[str, str] = {}
         if override_host:
             extra["Host"] = override_host
@@ -132,10 +191,22 @@ class MCPClient:
             raise AcceptanceError("response body exceeds the configured cap; refusing to parse it")
         payload = _parse_payload(raw, response_headers.get("content-type", ""))
         conn.close()
+        if status == 200 and not notification:
+            _validate_response(payload, expected_id)
         return status, payload, response_headers
 
     def close(self) -> None:  # kept for symmetry; connections are closed per request
         return None
+
+
+def _validate_response(payload: dict | list | None, expected_id: int | None) -> None:
+    """A 200 response must carry JSON-RPC 2.0 and echo the request id."""
+    if not isinstance(payload, dict):
+        raise AcceptanceError("HTTP 200 response is not a JSON-RPC object")
+    if payload.get("jsonrpc") != JSONRPC_VERSION:
+        raise AcceptanceError("HTTP 200 response has an invalid JSON-RPC version")
+    if expected_id is None or payload.get("id") != expected_id:
+        raise AcceptanceError("HTTP 200 response id does not match the request id")
 
 
 def _parse_payload(raw: bytes, content_type: str) -> dict | list | None:
@@ -148,10 +219,8 @@ def _parse_payload(raw: bytes, content_type: str) -> dict | list | None:
     return json.loads(text)
 
 
-def _rpc_error(payload: dict | list | None) -> str:
-    if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
-        return str(payload["error"])
-    return "unexpected payload"
+def _rpc_error(payload: dict | list | None) -> bool:
+    return isinstance(payload, dict) and isinstance(payload.get("error"), dict)
 
 
 def _result_text(payload: dict | list | None) -> str:
@@ -167,34 +236,58 @@ def _is_tool_error(payload: dict | list | None) -> bool:
     return isinstance(payload, dict) and isinstance(payload.get("result"), dict) and payload["result"].get("isError") is True
 
 
-def _memory_id(text: str) -> str | None:
+def _tool_payload(payload: dict | list | None) -> object:
+    """Decode the successful tool result text; return None when unclear."""
+    if _is_tool_error(payload):
+        return None
     try:
-        parsed = json.loads(text)
+        return json.loads(_result_text(payload))
     except (json.JSONDecodeError, ValueError):
         return None
-    if isinstance(parsed, dict) and isinstance(parsed.get("id"), str) and parsed["id"]:
-        return parsed["id"]
-    return None
 
 
-def _result_items(text: str) -> list:
-    try:
-        parsed = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
-        return []
-    return parsed.get("results") if isinstance(parsed, dict) and isinstance(parsed.get("results"), list) else []
+def _result_items(payload: dict | list | None) -> list:
+    data = _tool_payload(payload)
+    if isinstance(data, dict) and isinstance(data.get("results"), list):
+        return data["results"]
+    return []
 
 
-def _exact_matches(text: str, marker: str) -> int:
-    return sum(1 for item in _result_items(text) if isinstance(item, dict) and item.get("content") == marker)
+def _exact_matches(payload: dict | list | None, marker: str) -> int:
+    return sum(1 for item in _result_items(payload) if isinstance(item, dict) and item.get("content") == marker)
 
 
-def _result_ids(text: str, marker: str) -> set[str]:
+def _result_memory_ids(payload: dict | list | None, marker: str) -> set[str]:
     return {
-        item["id"]
-        for item in _result_items(text)
-        if isinstance(item, dict) and item.get("content") == marker and isinstance(item.get("id"), str)
+        item["memory_id"]
+        for item in _result_items(payload)
+        if isinstance(item, dict)
+        and item.get("content") == marker
+        and isinstance(item.get("memory_id"), str)
+        and item["memory_id"]
     }
+
+
+def _save_outcome(save_status: int, payload: dict | list | None) -> tuple[str, str]:
+    """Classify one save attempt against the pinned upstream contract.
+
+    Never parses ids out of the save response; the upstream save result has
+    no id field and id mining would be a contract violation.
+    """
+    if save_status != 200:
+        return UNKNOWN_OUTCOME, f"http_status={save_status}"
+    if _rpc_error(payload):
+        return UNKNOWN_OUTCOME, "rpc_error_response"
+    if _is_tool_error(payload):
+        code = _result_text(payload).strip()
+        if code in REJECT_TOOL_CODES:
+            return REJECTED, "tool_refusal_without_write"
+        # e.g. "timeout" or "internal_error": whether the memory persisted is unknown.
+        return UNKNOWN_OUTCOME, "tool_error_without_non_write_guarantee"
+    data = _tool_payload(payload)
+    if not isinstance(data, dict) or data.get("saved") != 1 or not isinstance(data.get("results"), list):
+        return UNKNOWN_OUTCOME, "malformed_or_unclear_save_response"
+    return CONFIRMED, "saved=1"
 
 
 def _add(
@@ -213,7 +306,7 @@ def _add(
 def http_status(host: str, port: int, route: str, timeout: float) -> int:
     if host not in LOOPBACK_HOSTS or not 1 <= int(port) <= 65535:
         raise AcceptanceError("only loopback endpoints are probed")
-    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    conn = http.client.HTTPConnection(host, port, timeout=_validate_timeout(timeout))
     try:
         conn.request("GET", route, headers={"Accept": "application/json"})
         return conn.getresponse().status
@@ -245,10 +338,19 @@ def run(
     """Run the acceptance suite; return (exit_code, evidence)."""
     if endpoint[0] not in LOOPBACK_HOSTS:
         raise AcceptanceError("endpoint must be a loopback address")
+    if project not in ALLOWED_PROJECTS:
+        raise AcceptanceError(
+            f"project {project!r} is out of scope; acceptance is restricted to the synthetic pilot project "
+            f"({', '.join(sorted(ALLOWED_PROJECTS))})"
+        )
+    if allow_write and resume_marker:
+        raise AcceptanceError("--allow-write and --resume-marker are mutually exclusive")
+    if allow_write and evidence_dir is None:
+        raise AcceptanceError("--allow-write requires --evidence-dir (the marker must be recorded before saving)")
+    _validate_timeout(timeout)
     checks: list[dict] = []
-    marker = resume_marker if resume_marker else None
+    marker: str | None = resume_marker
     saved = False
-    memory_id: str | None = None
 
     evidence: dict = {
         "script": "chronosgraph_mcp.py",
@@ -273,17 +375,8 @@ def run(
                 f"evidence directory {evidence_dir} already exists; choose a new directory (recovery runbook section 11)"
             )
         evidence_dir.mkdir(parents=True)
-    if allow_write:
-        if evidence_dir is None:
-            raise AcceptanceError("--allow-write requires --evidence-dir (the marker must be recorded before saving)")
-        if resume_marker:
-            marker = resume_marker
-        else:
-            marker = f"eternal-synthetic marker {uuid_hex()}"
-        evidence["marker"] = marker
-        evidence["save_outcome"] = "pending"
-        _write_evidence(evidence_dir, evidence)
-    elif resume_marker:
+        evidence_dir.chmod(0o700)
+    if resume_marker:
         evidence["marker"] = marker
 
     client = MCPClient(host, port, path, token, protocol, timeout)
@@ -315,10 +408,10 @@ def run(
     status, _, _ = client.request("initialize", _init_params(protocol), headers={"Origin": "https://attacker.example.invalid"})
     _add(checks, "T05", "unapproved Origin rejected", status == 403, f"status={status}")
 
-    # T06 initialization
+    # T06 initialization (response validated as JSON-RPC 2.0 with a matching id)
     status, payload, headers = client.request("initialize", _init_params(protocol))
     negotiated = ""
-    if status == 200 and isinstance(payload, dict) and "error" not in payload and isinstance(payload.get("result"), dict):
+    if status == 200 and isinstance(payload, dict) and not _rpc_error(payload) and isinstance(payload.get("result"), dict):
         negotiated = str(payload["result"].get("protocolVersion", ""))
         _add(checks, "T06", "MCP initialization", negotiated in SUPPORTED_PROTOCOLS, f"negotiated={negotiated!r}")
         evidence["protocol_negotiated"] = negotiated
@@ -335,7 +428,7 @@ def run(
     ok = (
         status == 200
         and isinstance(payload, dict)
-        and "error" not in payload
+        and not _rpc_error(payload)
         and "mcp-session-id" not in headers
         and "mcp-session-id" not in headers2
     )
@@ -344,22 +437,62 @@ def run(
     # T08 exact tool set
     status, payload, _ = client.request("tools/list", {})
     tools: set[str | None] = set()
-    if status == 200 and isinstance(payload, dict):
+    if status == 200 and isinstance(payload, dict) and not _rpc_error(payload):
         items = (payload.get("result") or {}).get("tools", [])
         tools = {tool.get("name") for tool in items if isinstance(tool, dict)}
-    _add(checks, "T08", "exact tool set", tools == EXPECTED_TOOLS, f"tools={sorted(tools)}" if tools != EXPECTED_TOOLS else "")
+    tool_summary = f"tools={sorted(t for t in tools if t)}" if tools != EXPECTED_TOOLS else ""
+    _add(checks, "T08", "exact tool set", tools == EXPECTED_TOOLS, tool_summary)
 
-    # T09 cross-project access denied (read-only search on the out-of-scope project)
+    # T09 cross-project access denied (read-only search on the fixed out-of-scope project)
     status, payload, _ = client.request(
         "tools/call",
         {"name": "memory_search", "arguments": {"query": "residual probe", "project": OUT_OF_SCOPE_PROJECT, "top_k": 10}},
     )
-    ok = status == 200 and _is_tool_error(payload) and "project_not_authorized" in _result_text(payload)
-    _add(checks, "T09", "cross-project access rejected", ok, "" if ok else f"status={status} text={_result_text(payload)[:80]}")
+    refusal_reported = _result_text(payload).strip() == "project_not_authorized"
+    ok = status == 200 and _is_tool_error(payload) and refusal_reported
+    _add(checks, "T09", "cross-project access rejected", ok, "" if ok else f"status={status} refusal_reported={refusal_reported}")
 
-    # T10 synthetic memory saved (exactly once; unknown outcome on timeout; never retried)
-    if allow_write:
-        assert marker is not None  # set in the --allow-write branch above
+    # The save runs only when the read-only gates above all passed (F-104).
+    gates_passed = all(item["status"] == PASS for item in checks)
+
+    # T10 synthetic memory saved (exactly once; unknown outcome on unknown; never retried)
+    if allow_write and not gates_passed:
+        _add(checks, "T10", "synthetic memory saved", False, "save blocked: read-only gates failed", status=NOT_ATTEMPTED)
+        evidence["save_outcome"] = NOT_ATTEMPTED
+    elif allow_write:
+        assert marker is None  # --allow-write and --resume-marker are mutually exclusive
+        marker = f"eternal-synthetic marker {uuid_hex()}"
+        evidence["marker"] = marker
+        if evidence_dir is not None:
+            # Pre-save persistence: the marker is on disk before anything is written.
+            _write_evidence(evidence_dir, evidence)
+
+        # T10a pre-save duplicate-marker check: the marker must not already exist.
+        try:
+            dup_status, dup_payload, _ = client.request(
+                "tools/call",
+                {"name": "memory_search", "arguments": {"query": marker, "project": project, "top_k": 10}},
+            )
+            dup_data = _tool_payload(dup_payload)
+            dup_exact = _exact_matches(dup_payload, marker)
+        except Exception as exc:  # noqa: BLE001
+            _add(checks, "T10a", "pre-save marker uniqueness", False, f"check inconclusive: {type(exc).__name__}", status=NOT_ATTEMPTED)
+            evidence["save_outcome"] = NOT_ATTEMPTED
+            evidence["finished_at"] = _now()
+            if evidence_dir is not None:
+                _write_evidence(evidence_dir, evidence)
+            return 1, evidence
+        dup_response_ok = dup_status == 200 and isinstance(dup_data, dict) and isinstance(dup_data.get("results"), list)
+        if not dup_response_ok or dup_exact != 0:
+            detail = f"inconclusive={not dup_response_ok} exact_matches={dup_exact}"
+            _add(checks, "T10a", "pre-save marker uniqueness", False, detail, status=NOT_ATTEMPTED)
+            evidence["save_outcome"] = NOT_ATTEMPTED
+            evidence["finished_at"] = _now()
+            if evidence_dir is not None:
+                _write_evidence(evidence_dir, evidence)
+            return 1, evidence
+        _add(checks, "T10a", "pre-save marker uniqueness", True)
+
         save_args = {
             "content": marker,
             "source": "manual",
@@ -367,51 +500,83 @@ def run(
             "tags": ["eternal-pilot", "synthetic"],
             "importance": 0.8,
         }
-        outcome = "completed"
+        evidence["save_outcome"] = ATTEMPTED
+        if evidence_dir is not None:
+            _write_evidence(evidence_dir, evidence)
         try:
             save_status, save_payload, _ = client.request("tools/call", {"name": "memory_save", "arguments": save_args})
         except Exception as exc:  # noqa: BLE001 - timeout, connection reset
-            _add(checks, "T10", "synthetic memory saved", False, f"exception: {type(exc).__name__}", status=UNKNOWN)
-            evidence["save_outcome"] = UNKNOWN
+            _add(checks, "T10", "synthetic memory saved", False, f"exception: {type(exc).__name__}", status=UNKNOWN_OUTCOME)
+            evidence["save_outcome"] = UNKNOWN_OUTCOME
             evidence["finished_at"] = _now()
-            _write_evidence(evidence_dir, evidence)
+            if evidence_dir is not None:
+                _write_evidence(evidence_dir, evidence)
             return 4, evidence
-        memory_id = _memory_id(_result_text(save_payload))
-        _add(checks, "T10", "synthetic memory saved", save_status == 200 and memory_id is not None, f"status={save_status}")
-        if not (save_status == 200 and memory_id is not None):
-            outcome = "failed"
+        outcome, detail = _save_outcome(save_status, save_payload)
+        _add(checks, "T10", "synthetic memory saved", outcome == CONFIRMED, f"outcome={detail}", status=outcome)
         evidence["save_outcome"] = outcome
-        evidence["memory_id"] = memory_id
-        saved = memory_id is not None and save_status == 200
-        _write_evidence(evidence_dir, evidence)
+        saved = outcome == CONFIRMED
+        evidence["saved"] = saved
+        if evidence_dir is not None:
+            _write_evidence(evidence_dir, evidence)
 
-    # T11 independent client retrieves the exact memory (also the resume verification path)
+    # T11 independent client retrieves the exact memory (also the resume verification path).
+    # The memory id is recorded only from this search, never from the save response (F-101).
     if saved or resume_marker:
         assert marker is not None
         second = MCPClient(host, port, path, token, client.protocol, timeout)
         try:
+            handshake_status, handshake_payload, _ = second.request("initialize", _init_params(second.protocol))
+            negotiated_b = ""
+            if handshake_status == 200 and isinstance(handshake_payload, dict) and isinstance(handshake_payload.get("result"), dict):
+                negotiated_b = str(handshake_payload["result"].get("protocolVersion", ""))
+            _add(checks, "T11a", "independent client initialize", negotiated_b in SUPPORTED_PROTOCOLS, f"negotiated={negotiated_b!r}")
+            if negotiated_b in SUPPORTED_PROTOCOLS:
+                second.protocol = negotiated_b
+            init_status, _, _ = second.request("notifications/initialized", None, notification=True)
+            _add(checks, "T11b", "independent client initialized notification", init_status == 202, f"status={init_status}")
             status, payload, _ = second.request(
                 "tools/call",
                 {"name": "memory_search", "arguments": {"query": marker, "project": project, "top_k": 10}},
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - transport or protocol failure on the verification path
+            _add(checks, "T11a", "independent client initialize", False, f"exception: {type(exc).__name__}")
+            _add(checks, "T11b", "independent client initialized notification", True, "skipped", status=SKIPPED)
             _add(checks, "T11", "independent client retrieved exact memory", False, f"exception: {type(exc).__name__}")
             status, payload = 0, None
-        second.close()
-        matches = _exact_matches(_result_text(payload), marker)
-        ids = _result_ids(_result_text(payload), marker)
+        handshake_ok = all(item["status"] == PASS for item in checks if item["id"] in ("T11a", "T11b"))
+        matches = _exact_matches(payload, marker)
+        ids = _result_memory_ids(payload, marker)
         id_ok = expected_memory_id is None or ids == {expected_memory_id}
+        ok = (
+            status == 200
+            and handshake_ok
+            and not _is_tool_error(payload)
+            and not _rpc_error(payload)
+            and matches == 1
+            and len(ids) == 1
+            and id_ok
+        )
         _add(
             checks,
             "T11",
             "independent client retrieved exact memory",
-            status == 200 and matches == 1 and id_ok,
+            ok,
             f"exact_matches={matches} ids={len(ids)} id_match={id_ok}",
         )
-        if matches == 1 and ids and expected_memory_id is None:
+        if matches == 1 and len(ids) == 1:
             evidence["memory_id"] = next(iter(ids))
+        else:
+            evidence["memory_id"] = None
     else:
-        _add(checks, "T11", "independent client retrieved exact memory", True, "skipped (no save performed and no resume marker)", status=SKIPPED)
+        _add(
+            checks,
+            "T11",
+            "independent client retrieved exact memory",
+            True,
+            "skipped (no save performed and no resume marker)",
+            status=SKIPPED,
+        )
 
     # T12 final health
     ready = http_status(host, port, "/readyz", timeout)
@@ -434,7 +599,9 @@ def run(
 
     if any(item["status"] == FAIL for item in checks):
         return 1, evidence
-    if any(item["status"] == UNKNOWN for item in checks):
+    if any(item["status"] in (REJECTED, NOT_ATTEMPTED) for item in checks):
+        return 1, evidence
+    if any(item["status"] == UNKNOWN_OUTCOME for item in checks):
         return 4, evidence
     return 0, evidence
 
@@ -442,10 +609,13 @@ def run(
 def _parse_probe(text: str) -> dict:
     try:
         probe = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except json.JSONDecodeError:
         raise AcceptanceError("probe payload is not valid JSON") from None
     if not isinstance(probe, dict) or not isinstance(probe.get("query"), str) or not probe["query"].strip():
         raise AcceptanceError("probe payload must contain a non-empty 'query'")
+    project = probe.get("project")
+    if project is not None and project not in ALLOWED_PROJECTS:
+        raise AcceptanceError(f"project {project!r} is out of scope; probe is restricted to the synthetic pilot project")
     return probe
 
 
@@ -459,33 +629,38 @@ def run_probe(
     top_k: int,
     timeout: float,
 ) -> int:
-    """Minimal initialize + search used inside an isolated restore container."""
+    """Minimal initialize + initialized notification + search (inside an isolated container)."""
     if endpoint[0] not in LOOPBACK_HOSTS:
         raise AcceptanceError("endpoint must be a loopback address")
+    if project not in ALLOWED_PROJECTS:
+        raise AcceptanceError("project is out of scope; probe is restricted to the synthetic pilot project")
+    _validate_timeout(timeout)
     host, port, path = endpoint
     client = MCPClient(host, port, path, token, protocol, timeout)
     out: dict[str, object] = {"endpoint": path, "initialized": False, "status": None, "search": None}
     try:
         status, payload, _ = client.request("initialize", _init_params(protocol))
-        out["initialized"] = status == 200 and isinstance(payload, dict) and "error" not in payload
+        initialized = status == 200 and isinstance(payload, dict) and not _rpc_error(payload)
         if status == 200 and isinstance(payload, dict) and isinstance(payload.get("result"), dict):
             negotiated = str(payload["result"].get("protocolVersion", ""))
             if negotiated in SUPPORTED_PROTOCOLS:
                 client.protocol = negotiated
+        nstatus, _, _ = client.request("notifications/initialized", None, notification=True)
+        out["initialized"] = initialized and nstatus == 202
         status, payload, _ = client.request(
             "tools/call",
             {"name": "memory_search", "arguments": {"query": query, "project": project, "top_k": top_k}},
         )
         out["status"] = status
-        if status == 200 and not _is_tool_error(payload):
+        if status == 200 and not _is_tool_error(payload) and not _rpc_error(payload):
             out["search"] = {
                 "results": [
-                    {"id": item.get("id"), "exact": item.get("content") == query}
-                    for item in _result_items(_result_text(payload))
+                    {"memory_id": item.get("memory_id"), "exact": item.get("content") == query}
+                    for item in _result_items(payload)
                 ]
             }
         else:
-            out["search"] = {"error": _result_text(payload)[:80] or _rpc_error(payload)}
+            out["search"] = {"error": "tool_error" if _is_tool_error(payload) else "rpc_or_transport_error"}
     except Exception as exc:  # noqa: BLE001
         out["search"] = {"error": f"{type(exc).__name__}"}
     print(json.dumps(out, ensure_ascii=True))
@@ -496,8 +671,29 @@ def uuid_hex() -> str:
     return uuid.uuid4().hex
 
 
+def _atomic_write(path: Path, text: str) -> None:
+    """Replace ``path`` atomically: temp file 0600, fsync, rename, fsync dir."""
+    tmp = path.parent / f".{path.name}.part"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
 def _write_evidence(directory: Path, evidence: dict) -> None:
-    (directory / "result.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+    directory.chmod(0o700)
+    _atomic_write(directory / "result.json", json.dumps(evidence, indent=2) + "\n")
 
 
 def _parse_loopback_url(url: str) -> tuple[str, int, str]:
@@ -515,7 +711,7 @@ def _read_token(args: argparse.Namespace) -> str:
     if args.token_stdin:
         token = sys.stdin.readline().rstrip("\n")
     else:
-        token = args.token_file.read_text(encoding="utf-8").strip()
+        token = _read_token_file(args.token_file)
     if not token:
         raise AcceptanceError("no token provided")
     return token
@@ -525,24 +721,49 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="ChronosGraph MCP acceptance client (synthetic only; loopback only).")
     parser.add_argument("--url", required=True, help="e.g. http://127.0.0.1:8765/mcp")
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--token-file", type=Path, help="path to the token file (0600, owner-managed)")
+    group.add_argument("--token-file", type=Path, help="path to the token file (a 0600 regular file owned by the invoking user)")
     group.add_argument("--token-stdin", action="store_true", help="read the token from stdin, one line")
-    parser.add_argument("--project", default="eternal-synthetic")
+    parser.add_argument("--project", default="eternal-synthetic", help="restricted to the synthetic pilot project")
     parser.add_argument("--protocol", default=PROTOCOL_DEFAULT, choices=SUPPORTED_PROTOCOLS)
     parser.add_argument("--evidence-dir", type=Path, default=None)
-    parser.add_argument("--allow-write", action="store_true", help="grant one memory_save on the credential project (requires --evidence-dir)")
-    parser.add_argument("--resume-marker", default=None, help="verify a previously saved marker instead of saving")
+    write_group = parser.add_mutually_exclusive_group()
+    write_group.add_argument(
+        "--allow-write",
+        action="store_true",
+        help="grant one memory_save on the credential project (requires --evidence-dir)",
+    )
+    write_group.add_argument("--resume-marker", default=None, help="verify a previously saved marker instead of saving (search-only)")
     parser.add_argument("--expected-memory-id", default=None, help="search result must match this memory id (resume verification)")
     parser.add_argument("--logs-file", type=Path, default=None, help="retained container logs checked for token/marker leakage (T13)")
     probe_group = parser.add_mutually_exclusive_group()
-    probe_group.add_argument("--probe-file", type=Path, default=None, help="{query,project,top_k} JSON; minimal initialize+search, JSON result on stdout")
-    probe_group.add_argument("--probe-stdin", action="store_true", help="token is the first stdin line and the probe JSON the remainder; JSON result on stdout")
-    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="HTTP timeout in seconds")
+    probe_group.add_argument(
+        "--probe-file",
+        type=Path,
+        default=None,
+        help="{query,project,top_k} JSON; minimal initialize+search, JSON result on stdout",
+    )
+    probe_group.add_argument(
+        "--probe-stdin",
+        action="store_true",
+        help="token is the first stdin line and the probe JSON the remainder; JSON result on stdout",
+    )
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="HTTP timeout in seconds (finite and positive)")
     args = parser.parse_args(argv)
 
     try:
+        if args.probe_file is not None or args.probe_stdin:
+            if args.allow_write or args.resume_marker or args.evidence_dir is not None:
+                raise AcceptanceError("probe mode is read-only; --allow-write, --resume-marker and --evidence-dir do not apply")
         endpoint = _parse_loopback_url(args.url)
         token = _read_token(args)
+        if args.project not in ALLOWED_PROJECTS:
+            raise AcceptanceError(
+                f"project {args.project!r} is out of scope; acceptance is restricted to the synthetic pilot project "
+                f"({', '.join(sorted(ALLOWED_PROJECTS))})"
+            )
+        for value in (args.resume_marker, args.expected_memory_id):
+            if isinstance(value, str) and value != value.strip():
+                raise AcceptanceError("markers and memory ids must be provided without surrounding whitespace")
         if args.probe_file is not None or args.probe_stdin:
             if args.probe_stdin:
                 probe_text = sys.stdin.read()
@@ -561,9 +782,6 @@ def main(argv: list[str] | None = None) -> int:
                 top_k=int(probe.get("top_k", 10)),
                 timeout=args.timeout,
             )
-        for value in (args.resume_marker, args.expected_memory_id):
-            if isinstance(value, str) and value != value.strip():
-                raise AcceptanceError("markers and memory ids must be provided without surrounding whitespace")
         code, evidence = run(
             endpoint,
             token,
@@ -577,7 +795,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
         )
         for item in evidence["results"]:
-            if item["status"] != PASS:
+            if item["status"] not in (PASS, SKIPPED, CONFIRMED):
                 print(f'{item["id"]} {item["status"]} {item["name"]}: {item["detail"]}')
         return code
     except AcceptanceError as exc:
