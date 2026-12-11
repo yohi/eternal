@@ -63,14 +63,21 @@ bin/eternalctl chronos-graph status
 
 ## 5. Private ingress (Owner-gated manual operation)
 
+Before ingress approval, record the approved exact `host:port` values in `/etc/eternal/chronos-graph.env` as `CHRONOS_INGRESS_HOSTS` (comma-separated, with no wildcard). Eternal passes these configured values both to the upstream service's allowed-host setting and to `ingress check`, which compares them with the Tailscale Serve mapping. Since the service was started in step 4, obtain Owner approval for a restart and a passing `admission-check --action restart`, then restart the service so its allowed-host setting takes effect before exposure:
+
+```bash
+bin/eternalctl chronos-graph admission-check --action restart
+bin/eternalctl chronos-graph restart
+```
+
+Then obtain Owner approval for the exact private ingress and a passing `admission-check --action ingress` before exposure. The ingress admission check is an explicit decision check; `ingress plan` and `ingress check` are read-only and do not evaluate or enforce admission. Eternal does not run or control the manual Tailscale Serve command. Funnel remains prohibited.
+
 ```bash
 bin/eternalctl chronos-graph admission-check --action ingress
 bin/eternalctl chronos-graph ingress plan    # prints: tailscale serve --bg --https=8443 http://127.0.0.1:8765
-# Only after Owner approval and a passing admission check, the Owner runs the printed command manually.
+# Only after Owner approval and a passing ingress admission check, the Owner runs the printed command manually.
 bin/eternalctl chronos-graph ingress check
 ```
-
-Before ingress approval, record the approved exact `host:port` values in `/etc/eternal/chronos-graph.env` as `CHRONOS_INGRESS_HOSTS` (comma-separated, with no wildcard). Eternal passes these configured values both to the upstream service's allowed-host setting and to `ingress check`, which compares them with the Tailscale Serve mapping. Obtain Owner approval for the exact private ingress and a passing `admission-check --action ingress` before exposure. The admission check is an explicit decision check; `ingress plan` and `ingress check` are read-only and do not evaluate or enforce admission. Eternal does not run or control the manual Tailscale Serve command. Funnel remains prohibited.
 
 Clients use `https://<node>.<tailnet>.ts.net:8443/mcp` with TLS verification and `Authorization: Bearer` from their environment. For OpenCode 2.4.2 use the upstream `mcp.servers` form with `oauth: false` and `protocol: "legacy"`. Client configuration belongs to dotfiles-ai and is not changed here.
 
