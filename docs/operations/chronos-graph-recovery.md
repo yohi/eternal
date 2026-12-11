@@ -45,6 +45,7 @@ Resume procedures for operations that stopped before completion. Principle: neve
 
 - The save may or may not have committed. Do not retry it unchanged; a retry can duplicate or merge content (deduplication is similarity-based, not idempotent).
 - Resume: `memory_search` for the exact marker. Exactly one match ⇒ completed. No match ⇒ the marker may still commit later while its slot is busy; wait, search again, and only then decide it failed. Record "outcome unknown — search confirmed one match" in evidence rather than "save failed".
+- Outcome vocabulary of the acceptance script: NOT_ATTEMPTED / ATTEMPTED / CONFIRMED / REJECTED / UNKNOWN_OUTCOME. Upstream tool errors that guarantee no write (`forbidden`, `project_not_authorized`, `unknown_tool`, `invalid_arguments`, `busy`) are REJECTED; `timeout` and `internal_error` (and any transport failure or malformed response) stay UNKNOWN_OUTCOME and are never retried.
 
 ## 7. Backup file exists, manifest missing
 
@@ -55,6 +56,7 @@ Resume procedures for operations that stopped before completion. Principle: neve
 
 - This is the normal starting point after a completed backup: proceed to restore with the existing file. `verify-backup` first, then `restore` (needs the `restore` admission) into a new empty target directory.
 - Never regenerate the backup to "refresh" its timestamp; re-use is by design.
+- The restore content-acceptance script (`scripts/acceptance/chronosgraph_restore.py`) delegates admission and backup verification itself (`eternalctl chronos-graph admission-check --action restore` and `verify-backup`), holds a per-incident operation lock and verifies the restore-directory isolation (including inode, hard-link and symlink checks and the no-second-writer container check) before creating any container. An interrupted run resumes by re-running the verification steps; deleting evidence, the backup or the restored database to "make it pass" is prohibited.
 
 ## 9. Restore directory already created
 
