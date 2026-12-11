@@ -14,7 +14,7 @@ The contract requires a loopback-only listener reached by Tailscale Serve on the
 | Item | Value |
 | --- | --- |
 | Artifact | `yohi/nexus` `fc695323a1ad2e5dfe547d9dfeb1bd17f5d8a535` (v3.0.0) built with `npm ci` in an isolated Docker build ([Dockerfile](../../deployments/nexus/build/Dockerfile), pinned `node:24-bookworm-slim` digest), exported with its Node.js binary to `releases/<commit>/`, root-owned and read-only, with a tree digest verified at every start |
-| Runtime | [eternal-nexus.service](../../deployments/nexus/eternal-nexus.service.in): `node … nexus.js serve-remote --config <base>/config/remote-config.json` as the dedicated user; only `LANCEDB_LOG=off`, `HOME` and `PATH=/usr/bin:/bin` are set |
+| Runtime | [eternal-nexus.service](../../deployments/nexus/eternal-nexus.service.in): `node … nexus.js serve-remote --config <base>/config/remote-config.json` as the dedicated user; the unit sets `LANCEDB_LOG=off`, `HOME`, `PATH=/usr/bin:/bin` and `NODE_EXTRA_CA_CERTS` for the local Ollama CA |
 | Source | `<base>/clone` owned by `NX_CLONE_OWNER`, read-only to the service, at `NX_APPROVED_COMMIT`, clean, no forbidden local Git keys, `/.nexus/` in `.git/info/exclude`; `<clone>/.nexus` service-owned `0700` |
 | Storage | `<base>/storage/<workspace>-<release12>-<commit12>`, service-owned `0700`, bound by Nexus to workspace and commit. A new release or commit always gets a fresh directory; old ones are never deleted |
 | Config | `remote-config.json` and `nexus-runtime.json` (`root:<svc> 0640`); local Ollama only, `maxConcurrency` 1 |
@@ -71,6 +71,7 @@ Install `stunnel` through the host's approved package source, and create both se
 useradd --system --home-dir /var/lib/eternal-nexus --create-home --shell /usr/sbin/nologin eternal-nexus
 chmod 0700 /var/lib/eternal-nexus
 useradd --system --user-group --no-create-home --shell /usr/sbin/nologin eternal-nexus-proxy
+install -d -m 0755 -o root -g root /etc/eternal
 install -m 0600 deployments/nexus/service.env.example /etc/eternal/nexus.env
 install -m 0600 deployments/nexus/admission.template.json /etc/eternal/nexus.admission.json
 ```
@@ -80,7 +81,9 @@ Set the workspace, repository, approved commit and Tailscale name; the example d
 ## 2. Install the release and prepare the workspace
 
 ```bash
-bin/eternalctl nexus install-release    # build admission; refuses to overwrite an installed release
+# First prepare deployments/nexus/artifact.lock.json and its pinned build inputs
+# for the new release B; review and approve its build destinations/artifact.
+bin/eternalctl nexus install-release    # build admission must approve B, its downloads and billing first
 bin/eternalctl nexus prepare            # prepare admission plus repository/network approval
 ```
 
@@ -111,10 +114,12 @@ The `admission-check --action ingress` command explicitly evaluates the ingress 
 ## Commit update, upgrade and rollback
 
 - Commit: set `NX_APPROVED_COMMIT` and add it to the admission record, then `bin/eternalctl nexus update-commit --commit <sha>`. The service stops, the clone is fetched and checked out as its owner, permissions are restored and a fresh storage root is selected before start.
-- Release: install it, set `NX_RELEASE`, admit it, then `bin/eternalctl nexus upgrade --release <sha>`.
+- Release: prepare and review an approved artifact lock and pinned build inputs for release B first. Before `install-release`, admit B for the `build` action and record approved build egress and required dependency billing evidence. `install-release` builds the release named by the lock; changing `NX_RELEASE` alone still targets release A in the current lock. After installation, set `NX_RELEASE` to B, approve B and the `upgrade` action in the admission record, then run `bin/eternalctl nexus upgrade --release <B-sha>`.
 - Rollback: set both values to the previous pair recorded in `state.json`, then `bin/eternalctl nexus rollback`. Its existing storage (bound to that pair) is reused.
 
 `update-commit` requires the `update_commit` action, the exact approved release and workspace commit, `network.egressApproved: true`, the configured repository in `network.approvedRepositories`, and matching `nexus_repository` billing evidence. Removing obsolete storage roots or rebuilding an index is a manual, Owner-approved operation; Eternal never deletes them.
+
+If `update-commit` fails after checkout but before saving `state.json`, `previous` may still describe an older selection rather than the selection that was running immediately before the attempted update. On a first update, `previous` may be absent, so `rollback` fails and does not restore the prior choice. Do not treat that state as a successful rollback: inspect the checked-out commit and state, stop the service if needed, then explicitly restore the previously approved commit and matching configuration under Owner authorization before running the normal admission and preflight/start flow. This recovery is separate from the `rollback` procedure above.
 
 ## Tokens, backup and restore
 

@@ -4,9 +4,9 @@ Service-specific deployment definitions. Each directory pins an upstream artifac
 
 | Directory | Contents | Status |
 | --- | --- | --- |
-| [chronos-graph/](chronos-graph/) | `compose.yaml`, `artifact.lock.json`, `service.env.example`, `admission.template.json`, `registry.example.json` (dummy hash) | Offline-verified; not deployed |
-| [nexus/](nexus/) | `eternal-nexus.service.in`, `eternal-nexus-ollama-tls.service.in`, `build/Dockerfile`, `artifact.lock.json`, `service.env.example`, `admission.template.json` | Offline-verified; not deployed |
+| [chronos-graph/](chronos-graph/) | `compose.yaml`, `artifact.lock.json`, `service.env.example`, `admission.template.json`, `registry.example.json` (dummy hash) | Selected offline checks recorded; not deployed |
+| [nexus/](nexus/) | `eternal-nexus.service.in`, `eternal-nexus-ollama-tls.service.in`, `build/Dockerfile`, `artifact.lock.json`, `service.env.example`, `admission.template.json` | Selected offline checks recorded; not deployed |
 
-Operate them only through `bin/eternalctl`, which applies admission and preflight first. See [operations](../docs/operations.md) and [SPEC §5](../SPEC.md#5-deployment-implementation).
+Use `bin/eternalctl` for lifecycle operations, but admission and preflight coverage varies by operation. In particular, ChronosGraph `stop` stops Compose without admission or preflight. See the operation-to-admission mapping and exceptions in [operations](../docs/operations.md#admission-record) and [SPEC §5.2](../SPEC.md#52-admission-and-fail-closed-rules).
 
 The Nexus TLS proxy requires host-installed `stunnel` and a separate non-root `eternal-nexus-proxy` account. Its CA certificate and server certificate/private-key bundle are host-provided runtime files and are intentionally not included here; see the [Nexus runbook](../docs/operations/nexus.md#local-ollama-tls-proxy) for their trust, placement and permission requirements.

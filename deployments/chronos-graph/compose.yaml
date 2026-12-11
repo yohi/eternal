@@ -56,9 +56,9 @@ services:
     memswap_limit: ${CHRONOS_MEM_LIMIT:?set by eternalctl}
     cpus: ${CHRONOS_CPUS:?set by eternalctl}
     pids_limit: ${CHRONOS_PIDS_LIMIT:?set by eternalctl}
-    # Not restarted on daemon/host restart: after reboot the operator must run
-    # `eternalctl chronos-graph start`, which re-checks the egress guard first.
-    restart: on-failure:3
+    # Never auto-start outside eternalctl; its start path re-runs preflight.
+    # After a host/daemon restart, the operator must invoke eternalctl manually.
+    restart: "no"
     healthcheck:
       test:
         - CMD

@@ -48,7 +48,7 @@ Nexus `prepare` and `update-commit` additionally require `network.egressApproved
 The templates are deliberately inadmissible: Tailscale and download billing are `unknown` until the Owner records evidence. Check without side effects:
 
 ```bash
-bin/eternalctl chronos-graph admission-check --action start
+bin/eternalctl chronos-graph admission-check --action start --image sha256:<approved-image-id>
 ```
 
 `admission-check --action ...` is an explicit evaluation of the requested action only; it does not cause another command to evaluate or enforce that action. `stop`, `status`, `health`, `preflight`, `backup`, `verify-backup`, validation commands, `egress-guard check`, and `ingress plan/check` do not evaluate admission. This does not mean these operations always succeed: for example, `stop` still requires root and a functioning service manager.
@@ -60,14 +60,14 @@ bin/eternalctl chronos-graph admission-check --action start
 | `preflight` | Read-only checks. Lists every `PASS`/`FAIL`; any failure blocks start |
 | `start` | Admission, preflight, exact artifact verification, start, then wait for upstream readiness. Not-ready is reported as an error; nothing is rolled back automatically |
 | `stop` | Graceful stop with a 60 s budget (above the upstream drain budget) |
-| `restart` | `stop` followed by the full `start` path |
+| `restart` | `stop` followed by the full `start` path; ChronosGraph and Nexus admission is evaluated as `restart`, not `start` |
 | `status`, `health` | Loopback probes of the private health routes; output contains status codes and sanitized reasons only |
 | `backup` | Consistent backup into the root-only backup directory with a manifest |
 | `restore` | Prepares an isolated copy; never overwrites live data |
 | `upgrade` | Pre-upgrade backup, then switch to an admitted artifact |
 | `rollback` | Returns to the previous artifact only when the stored schema allows it |
 
-The units are never enabled for boot and containers use `restart: on-failure:3`, so a host or daemon restart does not bring a service back without preflight. After a reboot run `start` again.
+The Nexus units are never enabled for boot. ChronosGraph Compose uses `restart: "no"` so Docker does not automatically restart it after a host or daemon restart; run `eternalctl chronos-graph start` after reboot to repeat admission and preflight. A container using `on-failure` may be restarted by Docker when its saved exit status is non-zero; that restart would bypass Eternal preflight, and is not used by this deployment.
 
 ## Runtime egress and ingress
 

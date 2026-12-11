@@ -37,9 +37,9 @@ make_lint:
 
 The PR #6 check-run observation reports SonarCloud Code Analysis success and CodeRabbit skipped. Neither is a substitute for the command-level test report. PR #7's checks observed before this correction were also SonarCloud success and CodeRabbit skipped on its then-current head; they do not verify the documentation changes in this commit.
 
-## Focused checks for this documentation correction
+## Focused checks for the preceding documentation correction
 
-These focused, offline checks ran against the unchanged product/test source at the starting commit below; the documentation edits themselves are reported separately. No broad test suite, root-mode container, build, service, network, or credential/certificate generation was run for this correction.
+These checks describe the preceding documentation correction only; they do not establish verification for later changes. No broad test suite, root-mode container, build, service, network, or credential/certificate generation was run for that correction.
 
 ```yaml
 tested_commit: de0aec012e89567297e9a16e500cf7780c3c5aad
@@ -58,6 +58,21 @@ secret_scan: "OBSERVED; changed diff checked for token-like values, private-key 
 evidence_source: "Commands run in this correction session; no raw external runner log"
 ```
 
+## Focused checks for this correction
+
+Only the selected checks below ran for this correction. The product/test source is based on the starting commit; the Compose expectation and documentation were changed in the working tree. No broad suite, root-mode container, or linter was run.
+
+```yaml
+tested_base_commit: d73012bb566931c56a87defd7843672c5cbfe868
+executed_at: "2026-12-11; precise command timestamps NOT_VERIFIED"
+selected_tests: "OBSERVED; test_static.PinTests.test_chronos_compose_disables_automatic_restart, test_static.ComposeContractTests.test_lifecycle_limits_and_logs, test_static.DocumentationLinkTests.test_relative_links_resolve, test_chronos.BackupRestoreTests.test_isolated_restore, test_chronos.BackupRestoreTests.test_restore_refuses_newer_schema, test_chronos.ConfigTests.test_allowed_hosts_composition, test_nexus.RenderTests.test_unit_hardening, test_nexus.RenderTests.test_tls_proxy_configuration_and_units_are_loopback_only (8 passed)"
+documentation_links: "OBSERVED; test_static.DocumentationLinkTests.test_relative_links_resolve passed"
+make_test: NOT_RUN
+make_test_root: NOT_RUN
+make_lint: NOT_RUN
+evidence_source: "Commands run in this correction session; tests were executed against the working tree"
+```
+
 ## Offline checks
 
 | Check | Result | Evidence |
@@ -65,12 +80,14 @@ evidence_source: "Commands run in this correction session; no raw external runne
 | Cost policy parses, matches enforced invariants, is unchanged; relaxed or unparsable policy denies admission | OBSERVED | `test_policy_config`: 26 tests passed at the focused-check identity above. |
 | Admission denies unknown/variable billing, unapproved fixed subscriptions, over-budget totals, policy-denied providers, Cloudflare Tunnel for Nexus, wrong host/environment, unlisted action/artifact/commit, non-synthetic data, Funnel/public exposure, unapproved build downloads; templates deny by default | NOT_VERIFIED | Related tests exist in `tests/test_policy_config.py` and `tests/test_nexus.py`; only `test_policy_config` and the two named Nexus admission tests in the focused-check record were run here. |
 | Host configuration parser refuses unknown keys (including `NEXUS_*`), duplicates, shell expansion, missing keys, invalid values, overlapping state paths, wildcard ingress hosts, non-loopback Ollama, raised limits | NOT_VERIFIED | Tests exist in `tests/test_policy_config.py`, `tests/test_chronos.py` and `tests/test_nexus.py`; this full set was not run here. |
-| ChronosGraph Compose effective config: UID 10001, read-only root, tmpfs, cap drop, no-new-privileges, `pull_policy: never`, loopback-only publish, directory-mounted read-only credentials, bind mounts without host-path creation, no Docker socket, masquerade disabled, 60 s stop grace, `on-failure:3`, limits, json-file rotation, `/readyz` healthcheck; missing variables fail | OBSERVED | `CliWiringTests` and `ComposeContractTests`: 7 passed at the focused-check identity above; Compose config was rendered locally, no containers were started. |
+| ChronosGraph Compose effective config at the historical focused-check identity: UID 10001, read-only root, tmpfs, cap drop, no-new-privileges, `pull_policy: never`, loopback-only publish, directory-mounted read-only credentials, bind mounts without host-path creation, no Docker socket, masquerade disabled, 60 s stop grace, `on-failure:3`, limits, json-file rotation, `/readyz` healthcheck; missing variables fail | OBSERVED | `CliWiringTests` and `ComposeContractTests`: 7 passed at the focused-check identity above; Compose config was rendered locally, no containers were started. These settings, including the then-current restart policy, describe that historical commit, not the current definition. |
+| Current ChronosGraph Compose restart policy disables automatic restarts | OBSERVED | `test_static.PinTests.test_chronos_compose_disables_automatic_restart` and `test_static.ComposeContractTests.test_lifecycle_limits_and_logs` passed in this correction; Compose config was rendered locally, no containers were started. |
 | ChronosGraph preflight: permissions/ownership, local filesystem, capacity (run and build), registry schema/permissions/dummy hash/active credential, egress guard rules, host identity | NOT_VERIFIED | Tests exist in `tests/test_chronos.py`; the full set was not run here and the PR #6 aggregate does not identify a tested SHA or individual cases. |
 | ChronosGraph start verifies admitted image ID before and after start, stops on mismatch, waits for readiness, reports not-ready without rollback; stop needs no admission | NOT_VERIFIED | Tests exist in `tests/test_chronos.py`; this behavior was not exercised in the focused checks, and PR #6 does not identify a tested SHA or individual cases. |
 | Credential registry: upstream schema rules, atomic replacement (new inode, `0440`), revoke/remove, raw token and invalid tools refused without modifying the file | NOT_VERIFIED | Tests exist in `tests/test_chronos.py`; this behavior was not exercised in the focused checks, and PR #6 does not identify a tested SHA or individual cases. |
 | Backup: offline SQLite backup API, online path through the upstream command, manifest with checksum and migrations, tamper detection, low-disk refusal | NOT_VERIFIED | Tests exist in `tests/test_chronos.py`; this behavior was not exercised in the focused checks, and PR #6 does not identify a tested SHA or individual cases. |
-| Isolated restore fixture: rejects unsafe targets/newer schemas and checks the copied synthetic marker directly in SQLite | OBSERVED | Focused `test_isolated_restore` passed at `de0aec012e89567297e9a16e500cf7780c3c5aad` (see focused checks). This is a fixture assertion, not an MCP content query or live recovery. |
+| Isolated restore fixture: rejects unsafe targets and checks the copied synthetic marker directly in SQLite | OBSERVED | Focused `test_isolated_restore` passed at `de0aec012e89567297e9a16e500cf7780c3c5aad` (see focused checks). This is a fixture assertion, not an MCP content query or live recovery. |
+| Isolated restore rejects data with a schema newer than the selected artifact | OBSERVED | Focused `test_restore_refuses_newer_schema` passed in this correction; this fixture result is separate from `test_isolated_restore` and is not live recovery evidence. |
 | `restore-check` fixture: selects an admitted immutable image, uses `--network none`, checks readiness and cleans up, including cleanup failures | OBSERVED | Four focused restore/cleanup tests passed at `de0aec012e89567297e9a16e500cf7780c3c5aad` (see focused checks). Docker is represented by the test runner; no live container was started. |
 | Nexus TLS proxy config/unit rendering, systemd unit validation, proxy-start/probe/Nexus-start ordering, and fail-closed cleanup after probe or Nexus start failure | OBSERVED | Five focused Nexus tests passed at `de0aec012e89567297e9a16e500cf7780c3c5aad` (see focused checks); HTTPS and services were mocked, and the unit was validated locally rather than installed or started on a host. |
 | Nexus CA/bundle parsing, exact file modes, and CA/key access with real service/proxy identities | NOT_VERIFIED | Tests exist in `tests/test_nexus.py` and `tests/test_root_mode.py`, but were not run in this correction. The retained PR #6 root-mode aggregate does not identify executed cases or tested SHA. |

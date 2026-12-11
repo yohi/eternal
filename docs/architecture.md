@@ -97,7 +97,7 @@ Do not create new subscriptions or cloud resources to settle architecture questi
 ## Incremental adoption and stop point
 
 1. The common hosting contract is merged; both upstream remote pilots and versioned deployment interfaces are released. Accept the refreshed integration status without treating it as deployment approval.
-2. Deployment definitions for both services are implemented and offline-verified (Issue #2). Next, the Owner selects the exact target host, approves artifact build destinations and records billing evidence before any live provisioning.
+2. Deployment definitions for both services are implemented; selected offline checks are recorded for Issue #2. Broad verification is not established. Next, the Owner selects the exact target host, approves artifact build destinations and records billing evidence before any live provisioning.
 3. With separate environment-specific authorization, run the bounded synthetic ChronosGraph pilot and record the results. Then integrate Nexus against its released contract and [#392](https://github.com/yohi/nexus/issues/392) pre-rollout conditions, with separate authorization.
 4. Abstract shared infrastructure only when a concrete reuse need is demonstrated. No automatic migration of Scribe, OCTG, monitoring or AI Gateway projects.
 

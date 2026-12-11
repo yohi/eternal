@@ -200,7 +200,7 @@ class ComposeContractTests(unittest.TestCase):
     def test_lifecycle_limits_and_logs(self) -> None:
         svc = self.svc
         self.assertEqual(svc["stop_grace_period"], "1m0s")
-        self.assertEqual(svc["restart"], "on-failure:3")
+        self.assertEqual(svc["restart"], "no")
         self.assertTrue(svc["mem_limit"])
         self.assertEqual(float(svc["cpus"]), 4.0)
         self.assertEqual(svc["pids_limit"], 512)
@@ -397,6 +397,10 @@ class CliAdmissionTests(TempDirTestCase):
 
 
 class PinTests(unittest.TestCase):
+    def test_chronos_compose_disables_automatic_restart(self) -> None:
+        compose = (REPO / "deployments/chronos-graph/compose.yaml").read_text()
+        self.assertIn("restart: \"no\"", compose)
+
     def test_chronos_lock(self) -> None:
         lock = json.loads((REPO / "deployments/chronos-graph/artifact.lock.json").read_text())
         self.assertEqual(lock["source"]["commit"], CHRONOS_COMMIT)
