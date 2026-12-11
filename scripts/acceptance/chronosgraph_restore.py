@@ -213,7 +213,7 @@ def run_container(runner: DockerRunner, *, container_name: str, image_id: str, r
         "none",
         "--read-only",
         "--tmpfs",
-        "/tmp",
+        "/work",
         "--cap-drop",
         "ALL",
         "--security-opt",
@@ -268,16 +268,16 @@ def run_content_probe(
     if not client_script.is_file():
         raise RestoreError("MCP client module not found next to this script")
     probe = json.dumps({"query": marker, "project": project, "top_k": top_k})
-    # The client script is copied into the container's private tmpfs /tmp; the
+    # The client script is copied into the container's private /work tmpfs; the
     # token and the probe payload are piped over stdin, never via host files.
-    runner.run(["cp", str(client_script), f"{container_name}:/tmp/{CLIENT_SCRIPT_NAME}"])
+    runner.run(["cp", str(client_script), f"{container_name}:/work/{CLIENT_SCRIPT_NAME}"])
     result = runner.run(
         [
             "exec",
             "-i",
             container_name,
             "/app/.venv/bin/python",
-            f"/tmp/{CLIENT_SCRIPT_NAME}",
+            f"/work/{CLIENT_SCRIPT_NAME}",
             "--url",
             INNER_URL,
             "--probe-stdin",

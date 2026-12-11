@@ -211,6 +211,8 @@ def _add(
 
 
 def http_status(host: str, port: int, route: str, timeout: float) -> int:
+    if host not in LOOPBACK_HOSTS or not 1 <= int(port) <= 65535:
+        raise AcceptanceError("only loopback endpoints are probed")
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
         conn.request("GET", route, headers={"Accept": "application/json"})
