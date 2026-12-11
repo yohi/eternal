@@ -129,6 +129,17 @@ bin/eternalctl chronos-graph rollback
 | Exit code 2 at start | Upstream startup check failed (message names the check) | Fix configuration; do not weaken checks |
 | Container OOM or SIGKILL | A memory may lack graph edges or vectors | Investigate; keep `stop_grace_period` above the upstream budget |
 
+## Local pilot tooling (2026-12-12)
+
+The synthetic-data Local Pilot completed Stages D-0 through D-5 on operator hardware; results are recorded in the [evidence record](../evidence/chronosgraph-local-pilot-2026-12-12.md). Reusable additions produced from that pilot:
+
+- [Host setup](chronos-graph-host-setup.md): baseline capture plus rootful/rootless Docker coexistence (host-local settings; examples only).
+- [Recovery runbook](chronos-graph-recovery.md): interrupt/resume procedures for build, credentials, readiness, egress guard, backup and restore.
+- `scripts/acceptance/chronosgraph_mcp.py`: reusable offline-capable MCP acceptance client (health, denial paths, initialize, stateless, tool set, save/search with explicit write consent). Run it only on the admitted artifact with an approved credential; the pilot's runs were owner-executed.
+- `scripts/acceptance/chronosgraph_restore.py`: restores into an isolated directory/image (`--network none`, fixed image ID) and verifies the restored memory by content and memory ID, complementing `restore-check`, which only proves readiness.
+
+Nothing in this section replaces admission: save/search runs against a live service and restore operations still require their Owner-approved actions.
+
 ## Accepted upstream limitations
 
 Single project per credential and no OAuth; `memory_save` responses include the embedding; the image is large because `uv.lock` resolves CUDA-enabled torch; library loggers created after startup may bypass the log boundary until restart; the reviewed `mcp==1.29.0` advisory mitigations apply to this artifact only. Re-review all of them before admitting real data.
