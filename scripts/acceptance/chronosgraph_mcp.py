@@ -375,7 +375,7 @@ def run(
 
     evidence: dict = {
         "script": "chronosgraph_mcp.py",
-        "endpoint": f"http://{endpoint[0]}:{endpoint[1]}{endpoint[2]}",
+        "endpoint": {"host": endpoint[0], "port": endpoint[1], "path": endpoint[2]},
         "protocol": protocol,
         "project": project,
         "write_consent": allow_write,

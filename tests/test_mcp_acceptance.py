@@ -276,6 +276,10 @@ class MCPAcceptanceTests(TempDirTestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             payload = json.loads((evidence_dir / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                payload["endpoint"],
+                {"host": "127.0.0.1", "port": mock_server.port, "path": "/mcp"},
+            )
             status = {item["id"]: item["status"] for item in payload["results"]}
             for test_id in ("T01", "T02", "T03", "T04", "T05", "T06", "T06b", "T07", "T08", "T09", "T12"):
                 self.assertEqual(status[test_id], "PASS", test_id)
