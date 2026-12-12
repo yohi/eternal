@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import threading
@@ -20,6 +21,7 @@ import time
 import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 from helpers import REPO, TempDirTestCase
 
@@ -42,9 +44,14 @@ class MockChronosHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _deny(self, code: int) -> None:
+        body = b"denied: invalid-json"
+        if code == 401 and self.server.mcp_large_rejection:  # type: ignore[attr-defined]
+            body = b"x" * 2_000_001
         self.send_response(code)
-        self.send_header("Content-Length", "0")
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        self.wfile.write(body)
 
     def _ok(self, payload: dict | None, status: int = 200) -> None:
         body = b"" if payload is None else json.dumps(payload).encode("utf-8")
@@ -57,18 +64,23 @@ class MockChronosHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path in ("/healthz", "/readyz"):
+            if self.path == "/readyz":
+                self.server.mcp_ready_requests += 1  # type: ignore[attr-defined]
+                if self.server.mcp_ready_requests == 2 and self.server.mcp_final_ready_error:  # type: ignore[attr-defined]
+                    self.close_connection = True
+                    return
             self._ok({"status": "ok"})
         else:
             self._deny(404)
 
     def _save_response(self, request_id: int, mode: str) -> None:
         """Save responses exactly like the upstream contract (and failure modes for regressions)."""
+        self.server.mcp_save_calls += 1  # type: ignore[attr-defined]
         if mode == "timeout":
             # Only the save hangs; other requests keep being served.
             threading.Event().wait(2.5)
             self._ok(None, status=200)  # never read by the already-timed-out client
             return
-        self.server.mcp_save_calls += 1  # type: ignore[attr-defined]
         self.server.mcp_saved_id = str(uuid.uuid4())  # type: ignore[attr-defined]
         self.server.mcp_saved_content = self.last_save_content  # type: ignore[attr-defined]
         self.server.mcp_save_contents.append(self.last_save_content)  # type: ignore[attr-defined]
@@ -82,6 +94,8 @@ class MockChronosHandler(BaseHTTPRequestHandler):
             self._tool_result(request_id, {"saved": 0, "results": []})
         elif mode == "saved_two":
             self._tool_result(request_id, {"saved": 2, "results": ["a", "b"]})
+        elif mode == "saved_bool":
+            self._tool_result(request_id, {"saved": True, "results": ["a"]})
         elif mode == "missing_results":
             self._tool_result(request_id, {"saved": 1})
         elif mode == "bad_rpc":
@@ -89,6 +103,13 @@ class MockChronosHandler(BaseHTTPRequestHandler):
             self._ok({"jsonrpc": "1.0", "id": request_id + 41, "result": {}})
         elif mode == "id_mismatch":
             self._ok({"jsonrpc": "2.0", "id": request_id + 41, "result": {"content": []}})
+        elif mode == "error_null":
+            self._ok({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": None,
+                "result": {"content": [{"type": "text", "text": json.dumps({"saved": 1, "results": ["ok"]})}]},
+            })
         else:
             # Upstream save results have no id field; `saved` and `results` only.
             self._tool_result(request_id, {"saved": 1, "results": ["<IngestionResult fixture>"]})
@@ -132,11 +153,15 @@ class MockChronosHandler(BaseHTTPRequestHandler):
             return
         request_id = request.get("id")
         method = request.get("method")
+        self.server.mcp_request_methods.append(method)  # type: ignore[attr-defined]
         if method == "initialize":
             self._ok({
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "result": {"protocolVersion": PROTOCOL, "serverInfo": {"name": "mock", "version": "0"}},
+                "result": {
+                    "protocolVersion": self.server.mcp_protocol,  # type: ignore[attr-defined]
+                    "serverInfo": {"name": "mock", "version": "0"},
+                },
             })
         elif method == "notifications/initialized":
             self._ok(None, status=202)
@@ -148,15 +173,19 @@ class MockChronosHandler(BaseHTTPRequestHandler):
                 self._ok({
                     "jsonrpc": "2.0",
                     "id": request_id,
-                    "result": {"tools": [{"name": "memory_save"}, {"name": "memory_search"}]},
+                    "result": {"tools": self.server.mcp_tools},  # type: ignore[attr-defined]
                 })
         elif method == "tools/call" and isinstance(request.get("params"), dict):
             name = request["params"].get("name")
             arguments = request["params"].get("arguments") or {}
             if name == "memory_save":
                 self.last_save_content = arguments.get("content", "")
+                logs_file = self.server.mcp_logs_file_to_delete  # type: ignore[attr-defined]
+                if logs_file is not None:
+                    logs_file.unlink()
                 self._save_response(request_id, self.server.mcp_save_mode)  # type: ignore[attr-defined]
             elif name == "memory_search":
+                self.server.mcp_search_arguments.append(arguments)  # type: ignore[attr-defined]
                 if arguments.get("project") != PROJECT:
                     self._tool_error(request_id, "project_not_authorized")
                     return
@@ -164,6 +193,14 @@ class MockChronosHandler(BaseHTTPRequestHandler):
                 saved_id = self.server.mcp_saved_id  # type: ignore[attr-defined]
                 saved_content = self.server.mcp_saved_content  # type: ignore[attr-defined]
                 query = arguments.get("query", "")
+                if mode == "malformed_json":
+                    body = b"{"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if saved_content and query in saved_content:
                     items = [{"memory_id": saved_id, "content": saved_content}]
                 else:
@@ -230,6 +267,14 @@ class MockServer:
         server.mcp_save_contents = []
         server.mcp_save_mode = self.save_mode
         server.mcp_search_mode = self.search_mode
+        server.mcp_search_arguments = []
+        server.mcp_protocol = PROTOCOL
+        server.mcp_tools = [{"name": "memory_save"}, {"name": "memory_search"}]
+        server.mcp_request_methods = []
+        server.mcp_ready_requests = 0
+        server.mcp_final_ready_error = False
+        server.mcp_logs_file_to_delete = None
+        server.mcp_large_rejection = False
         server.mcp_gate_fail = self.gate_fail
         server.mcp_expected_host = f"127.0.0.1:{server.server_address[1]}"
         self.thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -290,6 +335,117 @@ class MCPAcceptanceTests(TempDirTestCase):
             self.assertEqual(os.stat(evidence_dir).st_mode & 0o777, 0o700)
             self.assertEqual(os.stat(evidence_dir / "result.json").st_mode & 0o777, 0o600)
 
+    def test_oversized_non_json_rejection_is_classified_by_http_status(self) -> None:
+        with MockServer() as mock_server:
+            mock_server.server.mcp_large_rejection = True
+            evidence_dir = self.tmp / "oversized-rejection"
+            result = run_script(
+                "--url", _url(mock_server.port),
+                "--token-stdin",
+                "--evidence-dir", str(evidence_dir),
+                stdin=TEST_TOKEN + "\n",
+            )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        evidence = json.loads((evidence_dir / "result.json").read_text(encoding="utf-8"))
+        statuses = {item["id"]: item["status"] for item in evidence["results"]}
+        self.assertEqual(statuses["T02"], "PASS")
+        self.assertEqual(statuses["T03"], "PASS")
+
+    def test_initialization_does_not_record_unsupported_protocol(self) -> None:
+        unsupported = "untrusted-server-value"
+        with MockServer() as mock_server:
+            mock_server.server.mcp_protocol = unsupported
+            evidence_dir = self.tmp / "unsupported-protocol"
+            result = run_script(
+                "--url", _url(mock_server.port),
+                "--token-stdin",
+                "--evidence-dir", str(evidence_dir),
+                stdin=TEST_TOKEN + "\n",
+            )
+
+        evidence_text = (evidence_dir / "result.json").read_text(encoding="utf-8")
+        self.assertEqual(result.returncode, 1)
+        self.assertIsNone(json.loads(evidence_text)["protocol_negotiated"])
+        self.assertNotIn(unsupported, result.stdout + evidence_text)
+
+    def test_unexpected_tool_names_are_redacted_from_diagnostics(self) -> None:
+        unexpected_name = "untrusted-tool-name"
+        with MockServer() as mock_server:
+            mock_server.server.mcp_tools.append({"name": unexpected_name})
+            evidence_dir = self.tmp / "unexpected-tool"
+            result = run_script(
+                "--url", _url(mock_server.port),
+                "--token-stdin",
+                "--evidence-dir", str(evidence_dir),
+                stdin=TEST_TOKEN + "\n",
+            )
+
+        evidence_text = (evidence_dir / "result.json").read_text(encoding="utf-8")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn(unexpected_name, result.stdout + evidence_text)
+
+    def test_final_readiness_exception_is_recorded_and_evidence_is_finalized(self) -> None:
+        marker = "eternal-synthetic marker final readiness"
+        with MockServer() as mock_server:
+            mock_server.server.mcp_saved_id = "f" * 8
+            mock_server.server.mcp_saved_content = marker
+            mock_server.server.mcp_final_ready_error = True
+            evidence_dir = self.tmp / "final-readiness-error"
+            result = run_script(
+                "--url", _url(mock_server.port),
+                "--token-stdin",
+                "--resume-marker", marker,
+                "--evidence-dir", str(evidence_dir),
+                stdin=TEST_TOKEN + "\n",
+            )
+
+        self.assertEqual(result.returncode, 1)
+        evidence = json.loads((evidence_dir / "result.json").read_text(encoding="utf-8"))
+        statuses = {item["id"]: item["status"] for item in evidence["results"]}
+        self.assertEqual(statuses["T11"], "PASS")
+        self.assertEqual(statuses["T12"], "FAIL")
+        self.assertTrue(evidence["finished_at"])
+
+    def test_logs_file_that_disappears_after_preflight_fails_t13_and_finalizes(self) -> None:
+        logs_file = self.tmp / "retained.log"
+        logs_file.write_text("safe logs", encoding="utf-8")
+        with MockServer() as mock_server:
+            mock_server.server.mcp_logs_file_to_delete = logs_file
+            evidence_dir = self.tmp / "logs-race"
+            result = run_script(
+                "--url", _url(mock_server.port),
+                "--token-stdin",
+                "--allow-write",
+                "--evidence-dir", str(evidence_dir),
+                "--logs-file", str(logs_file),
+                stdin=TEST_TOKEN + "\n",
+            )
+
+        self.assertEqual(result.returncode, 1)
+        evidence = json.loads((evidence_dir / "result.json").read_text(encoding="utf-8"))
+        statuses = {item["id"]: item["status"] for item in evidence["results"]}
+        self.assertEqual(statuses["T11"], "PASS")
+        self.assertEqual(statuses["T13"], "FAIL")
+        self.assertIn("FileNotFoundError", next(item["detail"] for item in evidence["results"] if item["id"] == "T13"))
+        self.assertTrue(evidence["finished_at"])
+
+    def test_unreadable_logs_file_blocks_save_before_write_consent(self) -> None:
+        with MockServer() as mock_server:
+            evidence_dir = self.tmp / "missing-logs"
+            result = run_script(
+                "--url", _url(mock_server.port),
+                "--token-stdin",
+                "--allow-write",
+                "--evidence-dir", str(evidence_dir),
+                "--logs-file", str(self.tmp / "missing.log"),
+                stdin=TEST_TOKEN + "\n",
+            )
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("REFUSED", result.stderr)
+        self.assertEqual(mock_server.server.mcp_save_calls, 0)
+
     def test_write_run_saves_exactly_once_and_second_client_full_handshake(self) -> None:
         with MockServer() as mock_server:
             result, evidence_dir = _write_run(mock_server, self.tmp)
@@ -320,7 +476,7 @@ class MCPAcceptanceTests(TempDirTestCase):
             self.assertEqual(t10["status"], "UNKNOWN_OUTCOME")
             self.assertTrue(payload["marker"])
             # Exactly one save attempt: the timed-out save is never retried.
-            self.assertEqual(mock_server.server.mcp_save_calls, 0)
+            self.assertEqual(mock_server.server.mcp_save_calls, 1)
         # Give the hung handler thread time to finish so its answer cannot leak into another test.
         time.sleep(2.7)
 
@@ -356,7 +512,7 @@ class MCPAcceptanceTests(TempDirTestCase):
             self.assertNotIn("busy:", result.stdout)
 
     def test_unclear_save_response_is_unknown_outcome(self) -> None:
-        for mode in ("saved_zero", "saved_two", "missing_results"):
+        for mode in ("saved_zero", "saved_two", "saved_bool", "missing_results"):
             with self.subTest(mode=mode), MockServer(save_mode=mode) as mock_server:
                 result, evidence_dir = _write_run(mock_server, self.tmp, directory=f"d4-unclear-{mode}")
                 self.assertEqual(result.returncode, 4)
@@ -364,7 +520,7 @@ class MCPAcceptanceTests(TempDirTestCase):
                 self.assertEqual(payload["save_outcome"], "UNKNOWN_OUTCOME")
 
     def test_bad_jsonrpc_response_is_unknown_outcome(self) -> None:
-        for mode in ("bad_rpc", "id_mismatch"):
+        for mode in ("bad_rpc", "id_mismatch", "error_null"):
             with self.subTest(mode=mode), MockServer(save_mode=mode) as mock_server:
                 result, evidence_dir = _write_run(mock_server, self.tmp, directory=f"d4-protocol-{mode}")
                 self.assertEqual(result.returncode, 4)
@@ -473,6 +629,42 @@ class MCPAcceptanceTests(TempDirTestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_token_reader_validates_and_reads_the_same_open_file_descriptor(self) -> None:
+        reader = runpy.run_path(str(SCRIPT))["_read_token_file"]
+        token_file = self.tmp / "token-race"
+        replacement = self.tmp / "replacement-token"
+        token_file.write_text(TEST_TOKEN, encoding="utf-8")
+        token_file.chmod(0o600)
+        replacement.write_text("cgr_" + ("ab" * 20), encoding="utf-8")
+        replacement.chmod(0o600)
+        real_open = os.open
+        real_fstat = os.fstat
+        opened_fds: list[int] = []
+        fstat_fds: list[int] = []
+
+        def open_then_replace(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if Path(path) == token_file:
+                opened_fds.append(fd)
+                token_file.unlink()
+                token_file.symlink_to(replacement)
+            return fd
+
+        def record_fstat(fd):
+            fstat_fds.append(fd)
+            return real_fstat(fd)
+
+        try:
+            with patch("os.open", side_effect=open_then_replace), patch("os.fstat", side_effect=record_fstat):
+                token = reader(token_file)
+        finally:
+            if token_file.is_symlink():
+                token_file.unlink()
+
+        self.assertEqual(token, TEST_TOKEN)
+        self.assertEqual(len(opened_fds), 1)
+        self.assertIn(opened_fds[0], fstat_fds)
+
     def test_token_file_outside_working_directory_is_refused(self) -> None:
         with MockServer() as mock_server:
             work = self.tmp / "work"
@@ -573,6 +765,33 @@ class MCPAcceptanceTests(TempDirTestCase):
             )
             self.assertEqual(result.returncode, 1)
             self.assertIn("T11", result.stdout)
+            payload = json.loads((self.tmp / "d4-resume-bad-id" / "result.json").read_text(encoding="utf-8"))
+            t11 = next(item for item in payload["results"] if item["id"] == "T11")
+            self.assertEqual(t11["status"], "FAIL")
+            self.assertIn("id_match=False", t11["detail"])
+            self.assertIsNone(payload["memory_id"])
+
+    def test_independent_search_exception_keeps_completed_handshake_results_once(self) -> None:
+        marker = "eternal-synthetic marker transport failure"
+        with MockServer(search_mode="malformed_json") as mock_server:
+            mock_server.server.mcp_saved_id = "f" * 8
+            mock_server.server.mcp_saved_content = marker
+            evidence_dir = self.tmp / "d4-independent-exception"
+            result = run_script(
+                "--url", _url(mock_server.port),
+                "--token-stdin",
+                "--resume-marker", marker,
+                "--evidence-dir", str(evidence_dir),
+                stdin=TEST_TOKEN + "\n",
+            )
+
+        self.assertEqual(result.returncode, 1)
+        payload = json.loads((evidence_dir / "result.json").read_text(encoding="utf-8"))
+        statuses = {
+            test_id: [item["status"] for item in payload["results"] if item["id"] == test_id]
+            for test_id in ("T11a", "T11b", "T11")
+        }
+        self.assertEqual(statuses, {"T11a": ["PASS"], "T11b": ["PASS"], "T11": ["FAIL"]})
 
     def test_wrong_token_ends_in_failure(self) -> None:
         with MockServer() as mock_server:
@@ -628,6 +847,69 @@ class MCPAcceptanceTests(TempDirTestCase):
         self.assertEqual(result.returncode, 1)
         probe = json.loads(result.stdout.strip().splitlines()[-1])
         self.assertIn("error", probe["search"])
+
+    def test_probe_rejects_project_with_invalid_type(self) -> None:
+        with MockServer() as mock_server:
+            result = run_script(
+                "--url", _url(mock_server.port),
+                "--token-stdin",
+                "--probe-stdin",
+                stdin=TEST_TOKEN + "\n" + json.dumps({"query": "probe", "project": []}) + "\n",
+            )
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("REFUSED", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_probe_rejects_top_k_with_invalid_type(self) -> None:
+        for top_k in ("10", True, []):
+            with self.subTest(top_k=top_k), MockServer() as mock_server:
+                result = run_script(
+                    "--url", _url(mock_server.port),
+                    "--token-stdin",
+                    "--probe-stdin",
+                    stdin=TEST_TOKEN + "\n" + json.dumps({"query": "probe", "top_k": top_k}) + "\n",
+                )
+
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("REFUSED", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(mock_server.server.mcp_search_arguments, [])
+
+    def test_probe_project_null_and_omitted_top_k_keep_defaults(self) -> None:
+        for project in (None, "omitted"):
+            with self.subTest(project=project), MockServer() as mock_server:
+                probe = {"query": "probe"}
+                if project != "omitted":
+                    probe["project"] = project
+                result = run_script(
+                    "--url", _url(mock_server.port),
+                    "--token-stdin",
+                    "--probe-stdin",
+                    stdin=TEST_TOKEN + "\n" + json.dumps(probe) + "\n",
+                )
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    mock_server.server.mcp_search_arguments,
+                    [{"query": "probe", "project": PROJECT, "top_k": 10}],
+                )
+
+    def test_probe_stops_after_unsupported_initialize_protocol(self) -> None:
+        with MockServer() as mock_server:
+            mock_server.server.mcp_protocol = "unsupported-server-value"
+            result = run_script(
+                "--url", _url(mock_server.port),
+                "--token-stdin",
+                "--probe-stdin",
+                stdin=TEST_TOKEN + "\n" + json.dumps({"query": "probe"}) + "\n",
+            )
+
+        self.assertEqual(result.returncode, 1)
+        payload = json.loads(result.stdout)
+        self.assertFalse(payload["initialized"])
+        self.assertEqual(payload["status"], 200)
+        self.assertEqual(mock_server.server.mcp_request_methods, ["initialize"])
         # without --token-stdin (or --token-file) the invocation is refused by argparse
         result = run_script(
             "--url", "http://127.0.0.1:9/mcp",

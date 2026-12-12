@@ -48,10 +48,10 @@ Safety rules implemented here:
   captured ownership evidence; the live container is never stopped,
   restarted or replaced; a cleanup failure is always FAIL and preserves
   the backup, the restored database and the evidence;
-- the MCP client script and both probe inputs stay inside the container:
-  the script is copied into the container's `/tmp` tmpfs and the token and
-  probe payload are piped over stdin (`--token-stdin --probe-stdin`); the
-  token never appears in argv, logs or evidence;
+- the MCP client script is mounted read-only over the existing venv
+  activation file, and the token and probe payload are piped over stdin
+  (`--token-stdin --probe-stdin`); the token never appears in argv, logs or
+  evidence;
 - backups, restored databases and evidence are never deleted or overwritten;
   evidence output must not already exist; evidence files are written 0600,
   atomically with fsync.
@@ -92,8 +92,8 @@ DEFAULT_HTTP_TIMEOUT = 45.0  # matches the upstream request budget plus observed
 DEFAULT_EXEC_TIMEOUT = 90.0  # must exceed the full in-container HTTP sequence
 DEFAULT_STOP_TIMEOUT = 60
 CLIENT_SCRIPT_NAME = "chronosgraph_mcp.py"
+CLIENT_SCRIPT_TARGET = "/app/.venv/bin/activate"
 INNER_URL = "http://127.0.0.1:8765/mcp"
-PROBE_TMP_DIR = "/run/eternal-probe"
 RESTORED_UID = 10001
 RESTORED_GID = 10001
 RESTORED_MODE = 0o600
@@ -101,7 +101,7 @@ MEMORY_LIMIT_PATTERN = r"\d+([bkmg])?"
 CPUS_PATTERN = r"\d+(\.\d+)?"
 PIDS_PATTERN = r"\d+"
 HEX64 = frozenset("0123456789abcdef")
-DOCKER_SUBCOMMANDS = frozenset({"cp", "exec", "info", "inspect", "ps", "rm", "run", "stop"})
+DOCKER_SUBCOMMANDS = frozenset({"exec", "info", "inspect", "ps", "rm", "run", "stop"})
 DOCKER_ARG_PATTERN = re.compile(r"^[A-Za-z0-9_./:@,={}*|+ -]+$")
 
 
@@ -398,6 +398,7 @@ def run_container(
     image_id: str,
     restore_dir: Path,
     credentials_dir: Path,
+    client_script: Path,
     memory_limit: str,
     cpus: str,
     pids_limit: str,
@@ -406,6 +407,8 @@ def run_container(
     digest = image_id.removeprefix(IMAGE_PREFIX)
     if digest == image_id or len(digest) != 64 or any(ch not in HEX64 for ch in digest):
         raise RestoreError("image must be given as sha256:<full sha256 image id>")
+    if not client_script.is_file():
+        raise RestoreError("MCP client module not found next to this script")
     args = [
         "run",
         "-d",
@@ -418,8 +421,6 @@ def run_container(
         "--read-only",
         "--tmpfs",
         "/tmp:rw,nosuid,nodev,size=1g",
-        "--tmpfs",
-        f"{PROBE_TMP_DIR}:rw,nosuid,nodev,noexec,size=16m,mode=0700,uid={RESTORED_UID},gid={RESTORED_GID}",
         "--user",
         f"{RESTORED_UID}:{RESTORED_GID}",
         "--memory",
@@ -442,6 +443,8 @@ def run_container(
         f"type=bind,source={restore_dir.resolve()},target=/data",
         "--mount",
         f"type=bind,source={credentials_dir.resolve()},target=/run/chronos/credentials,readonly",
+        "--mount",
+        f"type=bind,source={client_script.resolve()},target={CLIENT_SCRIPT_TARGET},readonly",
         image_id,
     ]
     result = runner.run(args, capture=True)
@@ -510,18 +513,10 @@ def run_content_probe(
     exec_timeout: float,
 ) -> dict:
     """Run the MCP client inside the container; the token travels only over stdin."""
-    module_dir = Path(__file__).resolve().parent
-    client_script = module_dir / CLIENT_SCRIPT_NAME
     venv_check = runner.run(["exec", container_id, "test", "-x", "/app/.venv/bin/python"], check=False)
     if venv_check.returncode != 0:
         raise RestoreError("container does not expose the expected Python virtualenv")
-    if not client_script.is_file():
-        raise RestoreError("MCP client module not found next to this script")
     probe = json.dumps({"query": marker, "project": project, "top_k": top_k})
-    script_in_container = f"{CONTAINER_NAME_PREFIX}{secrets.token_hex(8)}.mcp.py"
-    # The client script is copied into the container's private /tmp tmpfs; the
-    # token and the probe payload are piped over stdin, never via host files.
-    runner.run(["cp", str(client_script), f"{container_id}:{PROBE_TMP_DIR}/{script_in_container}"])
     try:
         result = runner.run(
             [
@@ -529,7 +524,7 @@ def run_content_probe(
                 "-i",
                 container_id,
                 "/app/.venv/bin/python",
-                f"{PROBE_TMP_DIR}/{script_in_container}",
+                CLIENT_SCRIPT_TARGET,
                 "--url",
                 INNER_URL,
                 "--token-stdin",
@@ -723,17 +718,19 @@ def run_restore_acceptance(
                     image_id=image_id,
                     restore_dir=restore_dir,
                     credentials_dir=credentials_dir,
+                    client_script=Path(__file__).resolve().with_name(CLIENT_SCRIPT_NAME),
                     memory_limit=memory_limit,
                     cpus=cpus,
                     pids_limit=pids_limit,
                 )
-            except RestoreError as exc:
+            except (RestoreError, subprocess.SubprocessError, OSError) as exc:
                 # Failed create: no ownership evidence, so no removal by name (fail-closed).
+                detail = str(exc) if isinstance(exc, RestoreError) else type(exc).__name__
                 evidence["container"]["created"] = False
-                evidence["container"]["error"] = str(exc)
+                evidence["container"]["error"] = detail
                 evidence["container"]["cleanup"] = "skipped: no ownership evidence"
                 evidence["results"].append(
-                    {"id": "R01", "name": "isolated restore content verified", "status": "FAIL", "detail": f"create failed: {exc}"}
+                    {"id": "R01", "name": "isolated restore content verified", "status": "FAIL", "detail": f"create failed: {detail}"}
                 )
                 evidence["ok"] = False
                 evidence["finished_at"] = _now()
@@ -746,12 +743,18 @@ def run_restore_acceptance(
             try:
                 ownership = verify_ownership(runner, container_id=container_id, container_name=container_name, image_id=image_id)
                 evidence["container"]["ownership"] = {key: ownership[key] for key in ("config_image", "image", "created")}
-            except RestoreError as exc:
+            except (RestoreError, subprocess.SubprocessError, OSError) as exc:
                 # Without confirmed ownership the container is never stopped or removed.
+                detail = str(exc) if isinstance(exc, RestoreError) else type(exc).__name__
                 evidence["container"]["cleanup"] = "skipped: ownership not confirmed"
-                evidence["container"]["error"] = str(exc)
+                evidence["container"]["error"] = detail
                 evidence["results"].append(
-                    {"id": "R01", "name": "isolated restore content verified", "status": "FAIL", "detail": f"ownership not confirmed: {exc}"}
+                    {
+                        "id": "R01",
+                        "name": "isolated restore content verified",
+                        "status": "FAIL",
+                        "detail": f"ownership not confirmed: {detail}",
+                    }
                 )
                 evidence["ok"] = False
                 evidence["finished_at"] = _now()
@@ -779,12 +782,22 @@ def run_restore_acceptance(
                 evidence["results"].append(
                     {"id": "R01", "name": "isolated restore content verified", "status": "PASS" if ok else "FAIL", "detail": detail}
                 )
-            except RestoreError as exc:
+            except (RestoreError, subprocess.SubprocessError, OSError) as exc:
+                detail = str(exc) if isinstance(exc, RestoreError) else type(exc).__name__
                 evidence["results"].append(
-                    {"id": "R01", "name": "isolated restore content verified", "status": "FAIL", "detail": f"{exc}"}
+                    {"id": "R01", "name": "isolated restore content verified", "status": "FAIL", "detail": detail}
                 )
             finally:
-                cleanup = attempt_cleanup(runner, container_id)
+                try:
+                    cleanup = attempt_cleanup(runner, container_id)
+                except (RestoreError, subprocess.SubprocessError, OSError) as exc:
+                    detail = str(exc) if isinstance(exc, RestoreError) else type(exc).__name__
+                    cleanup = {
+                        "container_id": container_id,
+                        "stopped": False,
+                        "removed": False,
+                        "failed": detail,
+                    }
                 evidence["container"]["cleanup"] = cleanup
 
             cleanup_record = cleanup if isinstance(cleanup, dict) else {}

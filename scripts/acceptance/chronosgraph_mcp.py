@@ -109,20 +109,24 @@ def _validate_timeout(timeout: float) -> float:
 
 def _read_token_file(path: Path) -> str:
     """Read the token only from a 0600 regular file owned by the invoking user."""
+    fd = -1
     try:
-        info = path.lstat()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        info = os.fstat(fd)
+        if not stat_module.S_ISREG(info.st_mode):
+            raise AcceptanceError("token file must be a regular file (no symlinks or special files)")
+        if info.st_uid != os.getuid():
+            raise AcceptanceError("token file must be owned by the invoking user")
+        if info.st_mode & 0o777 != TOKEN_FILE_MODE:
+            raise AcceptanceError("token file must have mode 0600 (read/write for the owner only)")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = -1
+            return handle.read().strip()
     except OSError as exc:
         raise AcceptanceError(f"token file unreadable: {type(exc).__name__}") from None
-    if not stat_module.S_ISREG(info.st_mode):
-        raise AcceptanceError("token file must be a regular file (no symlinks or special files)")
-    if info.st_uid != os.getuid():
-        raise AcceptanceError("token file must be owned by the invoking user")
-    if info.st_mode & 0o777 != TOKEN_FILE_MODE:
-        raise AcceptanceError("token file must have mode 0600 (read/write for the owner only)")
-    try:
-        return path.read_text(encoding="utf-8").strip()
-    except OSError as exc:
-        raise AcceptanceError(f"token file unreadable: {type(exc).__name__}") from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _check_path_arg(name: str, value: Path | None) -> Path | None:
@@ -203,6 +207,9 @@ class MCPClient:
             response = conn.getresponse()
             status = response.status
             response_headers = {key.lower(): value for key, value in response.getheaders()}
+            if status != 200:
+                conn.close()
+                return status, None, response_headers
             raw = response.read(MAX_BODY_BYTES + 1)
         except Exception:
             conn.close()
@@ -297,7 +304,7 @@ def _save_outcome(save_status: int, payload: dict | list | None) -> tuple[str, s
     """
     if save_status != 200:
         return UNKNOWN_OUTCOME, f"http_status={save_status}"
-    if _rpc_error(payload):
+    if isinstance(payload, dict) and "error" in payload:
         return UNKNOWN_OUTCOME, "rpc_error_response"
     if _is_tool_error(payload):
         code = _result_text(payload).strip()
@@ -306,7 +313,12 @@ def _save_outcome(save_status: int, payload: dict | list | None) -> tuple[str, s
         # e.g. "timeout" or "internal_error": whether the memory persisted is unknown.
         return UNKNOWN_OUTCOME, "tool_error_without_non_write_guarantee"
     data = _tool_payload(payload)
-    if not isinstance(data, dict) or data.get("saved") != 1 or not isinstance(data.get("results"), list):
+    if (
+        not isinstance(data, dict)
+        or type(data.get("saved")) is not int
+        or data["saved"] != 1
+        or not isinstance(data.get("results"), list)
+    ):
         return UNKNOWN_OUTCOME, "malformed_or_unclear_save_response"
     return CONFIRMED, "saved=1"
 
@@ -369,6 +381,12 @@ def run(
     if allow_write and evidence_dir is None:
         raise AcceptanceError("--allow-write requires --evidence-dir (the marker must be recorded before saving)")
     _validate_timeout(timeout)
+    if logs_file is not None:
+        try:
+            with logs_file.open("r", encoding="utf-8", errors="replace"):
+                pass
+        except OSError as exc:
+            raise AcceptanceError(f"logs file unreadable: {type(exc).__name__}") from None
     checks: list[dict] = []
     marker: str | None = resume_marker
     saved = False
@@ -434,10 +452,12 @@ def run(
     negotiated = ""
     if status == 200 and isinstance(payload, dict) and not _rpc_error(payload) and isinstance(payload.get("result"), dict):
         negotiated = str(payload["result"].get("protocolVersion", ""))
-        _add(checks, "T06", "MCP initialization", negotiated in SUPPORTED_PROTOCOLS, f"negotiated={negotiated!r}")
-        evidence["protocol_negotiated"] = negotiated
         if negotiated in SUPPORTED_PROTOCOLS:
+            _add(checks, "T06", "MCP initialization", True, "protocol_supported=true")
+            evidence["protocol_negotiated"] = negotiated
             client.protocol = negotiated
+        else:
+            _add(checks, "T06", "MCP initialization", False, "protocol_supported=false")
     else:
         _add(checks, "T06", "MCP initialization", False, f"status={status} rpc_error={_rpc_error(payload)}")
 
@@ -461,7 +481,7 @@ def run(
     if status == 200 and isinstance(payload, dict) and not _rpc_error(payload):
         items = (payload.get("result") or {}).get("tools", [])
         tools = {tool.get("name") for tool in items if isinstance(tool, dict)}
-    tool_summary = f"tools={sorted(t for t in tools if t)}" if tools != EXPECTED_TOOLS else ""
+    tool_summary = f"tool_count={len(tools)} expected_tools_match=false" if tools != EXPECTED_TOOLS else ""
     _add(checks, "T08", "exact tool set", tools == EXPECTED_TOOLS, tool_summary)
 
     # T09 cross-project access denied (read-only search on the fixed out-of-scope project)
@@ -546,6 +566,8 @@ def run(
     if saved or resume_marker:
         assert marker is not None
         second = MCPClient(host, port, path, token, client.protocol, timeout)
+        failed_stage = "initialize"
+        t11_exception: str | None = None
         try:
             handshake_status, handshake_payload, _ = second.request("initialize", _init_params(second.protocol))
             negotiated_b = ""
@@ -554,16 +576,21 @@ def run(
             _add(checks, "T11a", "independent client initialize", negotiated_b in SUPPORTED_PROTOCOLS, f"negotiated={negotiated_b!r}")
             if negotiated_b in SUPPORTED_PROTOCOLS:
                 second.protocol = negotiated_b
+            failed_stage = "initialized notification"
             init_status, _, _ = second.request("notifications/initialized", None, notification=True)
             _add(checks, "T11b", "independent client initialized notification", init_status == 202, f"status={init_status}")
+            failed_stage = "search"
             status, payload, _ = second.request(
                 "tools/call",
                 {"name": "memory_search", "arguments": {"query": marker, "project": project, "top_k": 10}},
             )
         except Exception as exc:  # noqa: BLE001 - transport or protocol failure on the verification path
-            _add(checks, "T11a", "independent client initialize", False, f"exception: {type(exc).__name__}")
-            _add(checks, "T11b", "independent client initialized notification", True, "skipped", status=SKIPPED)
-            _add(checks, "T11", "independent client retrieved exact memory", False, f"exception: {type(exc).__name__}")
+            t11_exception = type(exc).__name__
+            if failed_stage == "initialize":
+                _add(checks, "T11a", "independent client initialize", False, f"exception: {t11_exception}")
+                _add(checks, "T11b", "independent client initialized notification", True, "skipped", status=SKIPPED)
+            elif failed_stage == "initialized notification":
+                _add(checks, "T11b", "independent client initialized notification", False, f"exception: {t11_exception}")
             status, payload = 0, None
         handshake_ok = all(item["status"] == PASS for item in checks if item["id"] in ("T11a", "T11b"))
         matches = _exact_matches(payload, marker)
@@ -583,9 +610,9 @@ def run(
             "T11",
             "independent client retrieved exact memory",
             ok,
-            f"exact_matches={matches} ids={len(ids)} id_match={id_ok}",
+            f"exception: {t11_exception}" if t11_exception else f"exact_matches={matches} ids={len(ids)} id_match={id_ok}",
         )
-        if matches == 1 and len(ids) == 1:
+        if ok and matches == 1 and len(ids) == 1:
             evidence["memory_id"] = next(iter(ids))
         else:
             evidence["memory_id"] = None
@@ -600,16 +627,23 @@ def run(
         )
 
     # T12 final health
-    ready = http_status(host, port, "/readyz", timeout)
-    _add(checks, "T12", "final health and readiness", ready == 200, f"readyz={ready}" if ready != 200 else "")
+    try:
+        ready = http_status(host, port, "/readyz", timeout)
+        _add(checks, "T12", "final health and readiness", ready == 200, f"readyz={ready}" if ready != 200 else "")
+    except Exception as exc:  # noqa: BLE001 - only the exception type is reported
+        _add(checks, "T12", "final health and readiness", False, f"exception: {type(exc).__name__}")
 
     # T13 retained logs contain neither the token nor the complete marker
     if logs_file is not None:
-        logs = logs_file.read_text(encoding="utf-8", errors="replace")
-        token_absent = token not in logs
-        marker_absent = marker is None or marker not in logs
-        missing = sorted([name for name, absent in (("token", token_absent), ("marker", marker_absent)) if not absent])
-        _add(checks, "T13", "token and marker absent from retained logs", token_absent and marker_absent, f"leaked={','.join(missing)}")
+        try:
+            logs = logs_file.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            _add(checks, "T13", "token and marker absent from retained logs", False, f"exception: {type(exc).__name__}")
+        else:
+            token_absent = token not in logs
+            marker_absent = marker is None or marker not in logs
+            missing = sorted([name for name, absent in (("token", token_absent), ("marker", marker_absent)) if not absent])
+            _add(checks, "T13", "token and marker absent from retained logs", token_absent and marker_absent, f"leaked={','.join(missing)}")
     else:
         _add(checks, "T13", "token and marker absent from retained logs", True, "skipped (no --logs-file)", status=SKIPPED)
 
@@ -635,8 +669,13 @@ def _parse_probe(text: str) -> dict:
     if not isinstance(probe, dict) or not isinstance(probe.get("query"), str) or not probe["query"].strip():
         raise AcceptanceError("probe payload must contain a non-empty 'query'")
     project = probe.get("project")
+    if project is not None and not isinstance(project, str):
+        raise AcceptanceError("probe project must be a string or null")
     if project is not None and project not in ALLOWED_PROJECTS:
         raise AcceptanceError(f"project {project!r} is out of scope; probe is restricted to the synthetic pilot project")
+    top_k = probe.get("top_k", 10)
+    if type(top_k) is not int:
+        raise AcceptanceError("probe top_k must be an integer")
     return probe
 
 
@@ -661,13 +700,21 @@ def run_probe(
     out: dict[str, object] = {"endpoint": path, "initialized": False, "status": None, "search": None}
     try:
         status, payload, _ = client.request("initialize", _init_params(protocol))
-        initialized = status == 200 and isinstance(payload, dict) and not _rpc_error(payload)
-        if status == 200 and isinstance(payload, dict) and isinstance(payload.get("result"), dict):
-            negotiated = str(payload["result"].get("protocolVersion", ""))
-            if negotiated in SUPPORTED_PROTOCOLS:
-                client.protocol = negotiated
+        result = payload.get("result") if isinstance(payload, dict) else None
+        negotiated = result.get("protocolVersion") if isinstance(result, dict) else None
+        if (
+            status != 200
+            or _rpc_error(payload)
+            or not isinstance(negotiated, str)
+            or negotiated not in SUPPORTED_PROTOCOLS
+        ):
+            out["status"] = status
+            out["search"] = {"error": "initialize_failed"}
+            print(json.dumps(out, ensure_ascii=True))
+            return 1
+        client.protocol = negotiated
         nstatus, _, _ = client.request("notifications/initialized", None, notification=True)
-        out["initialized"] = initialized and nstatus == 202
+        out["initialized"] = nstatus == 202
         status, payload, _ = client.request(
             "tools/call",
             {"name": "memory_search", "arguments": {"query": query, "project": project, "top_k": top_k}},

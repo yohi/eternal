@@ -2,7 +2,7 @@
 
 Docker is never contacted: a FakeRunner records every docker invocation and
 replies like the real CLI would against the admitted image (identity, ps,
-inspect health/ownership/mounts, run, cp, exec, stop, rm). The trusted
+inspect health/ownership/mounts, run, exec, stop, rm). The trusted
 admission and verify-backup steps are substituted with fakes; production
 delegates to bin/eternalctl. The live service, its container and the real
 backup directories are not touched.
@@ -44,13 +44,11 @@ restore = _load_module()
 
 class CliPathTests(TempDirTestCase):
     def test_cli_path_must_resolve_inside_working_directory(self) -> None:
-        outside = self.tmp / "outside"
-        outside.mkdir()
-        path = outside / "evidence.json"
+        path = Path.cwd() / "README.md"
         work = self.tmp / "work"
         work.mkdir()
 
-        with patch("pathlib.Path.cwd", return_value=work):
+        with patch("os.getcwd", return_value=str(work)):
             with self.assertRaisesRegex(restore.RestoreError, "working directory"):
                 restore._check_path_arg("--evidence-file", path)
 
@@ -61,7 +59,7 @@ class CliPathTests(TempDirTestCase):
         outside.mkdir()
         (work / "escape").symlink_to(outside, target_is_directory=True)
 
-        with patch("pathlib.Path.cwd", return_value=work):
+        with patch("os.getcwd", return_value=str(work)):
             with self.assertRaisesRegex(restore.RestoreError, "working directory"):
                 restore._check_path_arg("--evidence-file", work / "escape" / "evidence.json")
 
@@ -179,6 +177,7 @@ class FakeRunner:
         ownership_id: str | None = None,
         stop_fails: bool = False,
         remove_fails: bool = False,
+        health_error: Exception | None = None,
     ) -> None:
         self.calls: list[list[str]] = []
         self.inputs: list[bytes | None] = []
@@ -195,6 +194,7 @@ class FakeRunner:
         self.ownership_id = ownership_id or CONTAINER_ID
         self.stop_fails = stop_fails
         self.remove_fails = remove_fails
+        self.health_error = health_error
         self.container_name: str | None = None
 
     def run(self, args: list[str], *, check: bool = True, capture: bool = True, input_bytes: bytes | None = None, timeout: float | None = None):
@@ -224,18 +224,17 @@ class FakeRunner:
             else:
                 self.container_name = argv[argv.index("--name") + 1]
                 stdout = (CONTAINER_ID + "\n").encode("utf-8")
-        elif command == "cp" and check:
-            if len(argv) < 2 or not os.path.isfile(argv[1]):
-                returncode = 1
         elif command == "exec":
             if "test" in argv and self.fail_venv:
                 returncode = 1
-            elif any(arg.endswith(".mcp.py") for arg in argv):
+            elif "/app/.venv/bin/activate" in argv:
                 stdout = json.dumps(self.probe_result).encode("utf-8")
         elif command == "inspect":
             fmt = argv[2] if len(argv) > 2 else ""
             target = argv[-1]
             if "{{.State.Health.Status}}" in fmt:
+                if self.health_error is not None:
+                    raise self.health_error
                 if self.healthy:
                     stdout = b"healthy\n"
                 else:
@@ -398,13 +397,6 @@ class RestoreAcceptanceTests(TempDirTestCase):
         self.assertEqual(run_args[idx["--user"] + 1], f"{restore.RESTORED_UID}:{restore.RESTORED_GID}")
         tmpfs_mounts = [run_args[i + 1] for i, flag in enumerate(run_args) if flag == "--tmpfs"]
         self.assertIn("/tmp:rw,nosuid,nodev,size=1g", tmpfs_mounts)
-        self.assertIn(
-            (
-                f"/run/eternal-probe:rw,nosuid,nodev,noexec,size=16m,mode=0700,"
-                f"uid={restore.RESTORED_UID},gid={restore.RESTORED_GID}"
-            ),
-            tmpfs_mounts,
-        )
         self.assertEqual(run_args[idx["--memory"] + 1], "6g")
         self.assertEqual(run_args[idx["--memory-swap"] + 1], "6g")
         self.assertEqual(run_args[idx["--stop-timeout"] + 1], "60")
@@ -434,7 +426,7 @@ class RestoreAcceptanceTests(TempDirTestCase):
 
         # F-102: the in-container probe is invoked with BOTH stdin flags and the
         # token travelling over stdin only.
-        exec_calls = [argv for argv in runner.calls if argv[0] == "exec" and any(a.endswith(".mcp.py") for a in argv)]
+        exec_calls = [argv for argv in runner.calls if argv[0] == "exec" and "/app/.venv/bin/activate" in argv]
         self.assertEqual(len(exec_calls), 1)
         exec_args = exec_calls[0]
         self.assertIn("--token-stdin", exec_args)
@@ -446,10 +438,15 @@ class RestoreAcceptanceTests(TempDirTestCase):
             runner.inputs[probe_input_index],
             f"{TOKEN}\n{json.dumps({'query': MARKER, 'project': PROJECT, 'top_k': 10})}\n".encode(),
         )
-        # The client script is copied into its private, non-world-writable tmpfs.
-        cp_calls = [argv for argv in runner.calls if argv[0] == "cp"]
-        self.assertEqual(len(cp_calls), 1)
-        self.assertIn("/run/eternal-probe/", cp_calls[0][2])
+        # The client script is a read-only bind mount over the existing venv activation file.
+        client_mounts = [mount for mount in mounts if "chronosgraph_mcp.py" in mount]
+        self.assertEqual(
+            client_mounts,
+            [f"type=bind,source={(Path(restore.__file__).resolve().parent / 'chronosgraph_mcp.py').resolve()},"
+             "target=/app/.venv/bin/activate,readonly"],
+        )
+        self.assertFalse(any(argv[0] == "cp" for argv in runner.calls))
+        self.assertIn("/app/.venv/bin/activate", exec_args)
 
         # Cleanup: graceful stop first, then rm by captured ID (never -f, never by name).
         stop_calls = [argv for argv in runner.calls if argv[0] == "stop"]
@@ -554,6 +551,20 @@ class RestoreAcceptanceTests(TempDirTestCase):
         self.assertEqual([argv for argv in runner.calls if argv[0] == "stop"], [])
         self.assertTrue(self.evidence_file.exists())
 
+    def test_create_os_error_records_safe_r01_evidence_without_cleanup(self) -> None:
+        self._prepare_backup()
+        runner = FakeRunner(probe_result=self.probe_result())
+        with patch.object(restore, "run_container", side_effect=OSError("server response")):
+            code, evidence = self.run_acceptance(runner)
+
+        self.assertEqual(code, 1)
+        r01 = next(item for item in evidence["results"] if item["id"] == "R01")
+        self.assertEqual(r01["status"], "FAIL")
+        self.assertEqual(r01["detail"], "create failed: OSError")
+        self.assertEqual(evidence["container"]["error"], "OSError")
+        self.assertIn("no ownership evidence", evidence["container"]["cleanup"])
+        self.assertFalse(any(argv[0] in ("stop", "rm") for argv in runner.calls))
+
     def test_ownership_mismatch_refuses_cleanup_and_probe(self) -> None:
         self._prepare_backup()
         runner = FakeRunner(probe_result=self.probe_result())
@@ -581,6 +592,20 @@ class RestoreAcceptanceTests(TempDirTestCase):
         results = [item for item in evidence["results"] if item["id"] == "R01"]
         self.assertEqual(results[0]["status"], "FAIL")
 
+    def test_ownership_subprocess_error_records_safe_r01_without_cleanup(self) -> None:
+        self._prepare_backup()
+        runner = FakeRunner(probe_result=self.probe_result())
+        with patch.object(restore, "verify_ownership", side_effect=subprocess.SubprocessError("server response")):
+            code, evidence = self.run_acceptance(runner)
+
+        self.assertEqual(code, 1)
+        r01 = next(item for item in evidence["results"] if item["id"] == "R01")
+        self.assertEqual(r01["status"], "FAIL")
+        self.assertEqual(r01["detail"], "ownership not confirmed: SubprocessError")
+        self.assertEqual(evidence["container"]["error"], "SubprocessError")
+        self.assertEqual(evidence["container"]["cleanup"], "skipped: ownership not confirmed")
+        self.assertFalse(any(argv[0] in ("stop", "rm") for argv in runner.calls))
+
     def test_health_never_reached_fails_and_still_cleans_up(self) -> None:
         self._prepare_backup()
         runner = FakeRunner(probe_result=self.probe_result(), healthy=False)
@@ -592,7 +617,28 @@ class RestoreAcceptanceTests(TempDirTestCase):
         self.assertTrue(evidence["container"]["cleanup"]["removed"])
         self.assertFalse(evidence["ok"])
         # no probe was attempted
-        self.assertEqual([argv for argv in runner.calls if argv[0] == "exec" and any(a.endswith(".mcp.py") for a in argv)], [])
+        self.assertEqual([argv for argv in runner.calls if argv[0] == "exec" and "/app/.venv/bin/activate" in argv], [])
+
+    def test_probe_subprocess_and_os_errors_are_safe_failures_with_cleanup_evidence(self) -> None:
+        for error in (
+            subprocess.SubprocessError("response secret"),
+            OSError("response secret"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self._prepare_backup()
+                self.evidence_file = self.tmp / f"evidence-{type(error).__name__}.json"
+                runner = FakeRunner(probe_result=self.probe_result(), health_error=error)
+                code, evidence = self.run_acceptance(runner)
+
+                self.assertEqual(code, 1)
+                r01 = next(item for item in evidence["results"] if item["id"] == "R01")
+                self.assertEqual(r01["status"], "FAIL")
+                self.assertIn(type(error).__name__, r01["detail"])
+                self.assertNotIn("response secret", r01["detail"])
+                self.assertTrue(evidence["container"]["cleanup"]["stopped"])
+                self.assertTrue(evidence["container"]["cleanup"]["removed"])
+                saved = json.loads(self.evidence_file.read_text(encoding="utf-8"))
+                self.assertEqual(saved["container"]["cleanup"], evidence["container"]["cleanup"])
 
     def test_evidence_file_must_not_exist(self) -> None:
         self._prepare_backup()
@@ -864,6 +910,21 @@ class RestoreAcceptanceTests(TempDirTestCase):
         stop_calls = [argv for argv in runner.calls if argv[0] == "stop"]
         self.assertEqual(len(stop_calls), 1)
 
+    def test_cleanup_exception_is_a_safe_r02_failure_saved_to_evidence(self) -> None:
+        self._prepare_backup()
+        runner = FakeRunner(probe_result=self.probe_result())
+        with patch.object(restore, "attempt_cleanup", side_effect=OSError("cleanup secret")):
+            code, evidence = self.run_acceptance(runner)
+
+        self.assertEqual(code, 1)
+        r02 = next(item for item in evidence["results"] if item["id"] == "R02")
+        self.assertEqual(r02["status"], "FAIL")
+        cleanup = evidence["container"]["cleanup"]
+        self.assertEqual(cleanup["failed"], "OSError")
+        self.assertNotIn("cleanup secret", json.dumps(cleanup))
+        saved = json.loads(self.evidence_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["container"]["cleanup"], cleanup)
+
     def test_stop_failure_is_never_pass(self) -> None:
         self._prepare_backup()
         runner = FakeRunner(probe_result=self.probe_result(), stop_fails=True)
@@ -882,7 +943,7 @@ class RestoreAcceptanceTests(TempDirTestCase):
         self.assertEqual(result["id"], "R01")
         self.assertEqual(result["status"], "FAIL")
         self.assertIn("virtualenv", result["detail"])
-        probe_calls = [argv for argv in runner.calls if argv[0] == "exec" and any(arg.endswith(".mcp.py") for arg in argv)]
+        probe_calls = [argv for argv in runner.calls if argv[0] == "exec" and "/app/.venv/bin/activate" in argv]
         self.assertEqual(probe_calls, [])
         # cleanup still performed for the container the script created
         self.assertEqual(len([argv for argv in runner.calls if argv[0] == "rm"]), 1)
