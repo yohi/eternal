@@ -12,25 +12,27 @@ Safety rules implemented here:
 
 - stdlib-only; the only host actions are read-only checks plus exactly one
   short-lived container, created, inspected and removed by this script;
-- trusted admission is re-evaluated through the existing operator tool, not
-  reimplemented: `eternalctl chronos-graph admission-check --action restore
-  --image <id>` and `eternalctl chronos-graph verify-backup <backup>` (the
-  real SQLite integrity/schema verification) must both pass before anything
-  is started; admission records are read nowhere and modified nowhere;
+- the same trusted host-local configuration and eternalctl service lock are
+  used for the whole run; admission and backup verification are delegated to
+  eternalctl, while the existing internal restore preflight validates the
+  recorded artifact, schema, owner/mode and Credential Registry without
+  re-entering a lock-taking command; admission records are never modified;
 - the backup identity is verified before anything else (file name, full-file
   SHA-256 against the manifest, schema list) and the restored database must
   be byte-identical to the backup (same SHA-256);
-- isolation is fail-closed against the paths given on the command line: the
+- isolation is fail-closed against the trusted service configuration: paths
+  given on the command line must match configured live data, backup and
+  credential directories; the
   restore directory must be a real directory (no symlinks) separated from
   the live data and backup directories, the database must be a regular file
   with exactly one link, UID/GID/mode as restored, and no hard link or
   shared inode with the live or backup database; no other *running*
-  container may already mount the restore directory (no second writer);
-- a per-incident exclusive, non-blocking operation lock (the same flock
-  contract as `eternalctl`) guards the run;
-- the daemon identity is read and verified (a rootless daemon is refused),
-  so the run cannot silently land on a rootless or remote daemon; only a
-  unix:// socket is accepted and no runner can be injected via CLI;
+  container may mount the restore directory or an overlapping ancestor or
+  descendant (no second writer);
+- the service-wide `<CHRONOS_STATE_DIR>/.eternalctl.lock` guards the run;
+- only `/usr/bin/docker` and `unix:///var/run/docker.sock` are accepted;
+  Docker context/config environment is discarded, and DockerRootDir and
+  security options must identify the expected rootful daemon;
 - the container uses the fixed image ID passed as ``sha256:...`` and the
   proven D-5 runtime configuration: `--user 10001:10001`, no network, never
   pulled, read-only root, tmpfs `/tmp:rw,nosuid,nodev,size=1g`, dropped
@@ -58,7 +60,6 @@ Safety rules implemented here:
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import json
 import math
@@ -70,7 +71,6 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
 from datetime import datetime, UTC
 from pathlib import Path
 
@@ -78,6 +78,12 @@ DB_NAME = "memories.db"
 IMAGE_PREFIX = "sha256:"
 CONTAINER_NAME_PREFIX = "eternal-restore-accepted-"
 DEFAULT_DOCKER_HOST_PREFIX = "unix:///"
+TRUSTED_SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+TRUSTED_DOCKER_BINARY = "/usr/bin/docker"
+TRUSTED_PYTHON = "/usr/bin/python3"
+ROOTFUL_DOCKER_HOST = "unix:///var/run/docker.sock"
+ROOTFUL_DOCKER_ROOT = "/var/lib/docker"
+DEFAULT_ETERNAL_CONFIG = Path("/etc/eternal/chronos-graph.env")
 DEFAULT_MEMORY_LIMIT = "6g"
 DEFAULT_CPUS = "4"
 DEFAULT_PIDS_LIMIT = "512"
@@ -152,14 +158,18 @@ class DockerRunner:
     """Thin recorded wrapper around docker CLI; only explicit subcommands."""
 
     def __init__(self, docker_host: str, timeout: float = 120.0) -> None:
+        if docker_host != ROOTFUL_DOCKER_HOST:
+            raise RestoreError(f"docker host must be fixed to {ROOTFUL_DOCKER_HOST}")
         self.docker_host = docker_host
         self.timeout = timeout
         self.calls: list[list[str]] = []
 
     def env(self) -> dict:
-        env = dict(os.environ)
-        env["DOCKER_HOST"] = self.docker_host
-        return env
+        return {
+            "PATH": TRUSTED_SYSTEM_PATH,
+            "HOME": "/root",
+            "DOCKER_HOST": ROOTFUL_DOCKER_HOST,
+        }
 
     def run(
         self,
@@ -178,7 +188,7 @@ class DockerRunner:
             safe_args.append(match.group(0))
         if not safe_args or safe_args[0] not in DOCKER_SUBCOMMANDS:
             raise RestoreError("unsafe docker argument")
-        argv = ["docker", *safe_args]
+        argv = [TRUSTED_DOCKER_BINARY, *safe_args]
         self.calls.append(list(argv))
         result = subprocess.run(
             argv,
@@ -197,35 +207,29 @@ class DockerRunner:
         return sum(1 for argv in self.calls if len(argv) > 1 and argv[1] == "run")
 
 
-@contextmanager
-def operation_lock(lock_path: Path):
-    """Exclusive, non-blocking per-incident lock (same flock contract as eternalctl)."""
-    if lock_path.parent.name:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RestoreError("another restore acceptance or eternalctl-equivalent operation holds the per-incident lock") from None
-        yield
-    finally:
-        os.close(fd)
-
-
 def eternalctl_argv() -> list[str]:
     """Locate the repository's operator CLI; fail closed when absent."""
     eternalctl = Path(__file__).resolve().parents[2] / "bin" / "eternalctl"
     if not eternalctl.is_file():
         raise RestoreError("bin/eternalctl not found; trusted admission and verify-backup cannot be delegated")
-    return [sys.executable, "-I", str(eternalctl)]
+    return [TRUSTED_PYTHON, "-I", str(eternalctl)]
 
 
 def run_eternalctl(args: list[str], *, timeout: float = 300.0) -> None:
     """Run an existing eternalctl subcommand and require success (exit 0)."""
     argv = [*eternalctl_argv(), *args]
     try:
-        result = subprocess.run(argv, check=False, capture_output=True, timeout=timeout)
+        result = subprocess.run(
+            argv,
+            env={
+                "PATH": TRUSTED_SYSTEM_PATH,
+                "HOME": "/root",
+                "DOCKER_HOST": ROOTFUL_DOCKER_HOST,
+            },
+            check=False,
+            capture_output=True,
+            timeout=timeout,
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RestoreError(f"eternalctl {' '.join(args[:2])} could not be run: {type(exc).__name__}") from None
     if result.returncode != 0:
@@ -284,10 +288,13 @@ def verify_backup_identity(
         raise RestoreError("restored database has more than one hard link")
     for other in (live_data_dir / DB_NAME, backup):
         try:
-            if other.exists() and os.stat(other).st_ino == info.st_ino and os.stat(other).st_dev == info.st_dev:
-                raise RestoreError(f"restored database shares an inode with {other}")
-        except OSError:
+            other_info = other.stat()
+        except FileNotFoundError:
             continue
+        except OSError:
+            raise RestoreError("could not verify inode separation from live data and backup (fail-closed)") from None
+        if other_info.st_ino == info.st_ino and other_info.st_dev == info.st_dev:
+            raise RestoreError(f"restored database shares an inode with {other}")
     stat = restored.stat()
     identity = {
         "backup": backup.name,
@@ -334,18 +341,26 @@ def verify_isolation(restore_dir: Path, live_data_dir: Path, backup_dir: Path | 
 
 def verify_daemon_identity(runner: DockerRunner) -> dict:
     """Read and verify the daemon identity; refuse anything but a rootful daemon."""
-    result = runner.run(["info", "--format", "{{.OperatingSystem}}|{{.SecurityOptions}}"], check=False)
+    result = runner.run(
+        ["info", "--format", "{{.DockerRootDir}}|{{.OperatingSystem}}|{{.SecurityOptions}}"],
+        check=False,
+    )
     if result.returncode != 0:
         raise RestoreError("docker daemon identity could not be read (fail-closed)")
     text = result.stdout.decode("utf-8", errors="replace").strip()
-    parts = text.split("|", 1)
-    operating_system = parts[0]
-    security_options = parts[1] if len(parts) > 1 else ""
-    if not operating_system:
+    parts = text.split("|")
+    docker_root = parts[0]
+    operating_system = parts[1] if len(parts) > 1 else ""
+    security_options = parts[2] if len(parts) > 2 else ""
+    if docker_root != ROOTFUL_DOCKER_ROOT or not operating_system or not security_options.strip() or len(parts) != 3:
         raise RestoreError("docker daemon identity incomplete (fail-closed)")
     if "rootless" in security_options.lower():
         raise RestoreError("the selected daemon reports rootless; restore acceptance requires the rootful daemon")
-    return {"operating_system": operating_system, "security_options": security_options.strip()}
+    return {
+        "docker_root": docker_root,
+        "operating_system": operating_system,
+        "security_options": security_options.strip(),
+    }
 
 
 def assert_no_active_container(runner: DockerRunner, restore_dir: Path) -> None:
@@ -353,7 +368,6 @@ def assert_no_active_container(runner: DockerRunner, restore_dir: Path) -> None:
     listing = runner.run(["ps", "--format", "{{.ID}}"], check=False)
     if listing.returncode != 0:
         raise RestoreError("running containers could not be listed (fail-closed)")
-    target = str(restore_dir.resolve())
     for container in listing.stdout.decode("utf-8", errors="replace").split():
         mounts = runner.run(["inspect", "--format", "{{json .Mounts}}", container], check=False)
         if mounts.returncode != 0:
@@ -367,8 +381,11 @@ def assert_no_active_container(runner: DockerRunner, restore_dir: Path) -> None:
         for mount in parsed:
             if not isinstance(mount, dict):
                 continue
-            source = str(mount.get("Source", "")).rstrip("/")
-            if source == target or source.startswith(target + "/"):
+            source_value = mount.get("Source")
+            if not isinstance(source_value, str) or not source_value:
+                continue
+            source = Path(source_value)
+            if _same_or_inside(restore_dir, source):
                 raise RestoreError(
                     f"running container {container[:12]} already mounts the restore directory; refusing to start a second writer"
                 )
@@ -591,12 +608,14 @@ def run_restore_acceptance(
     pids_limit: str = DEFAULT_PIDS_LIMIT,
     runner: DockerRunner | None = None,
     external_checks: dict[str, Callable[[], None]] | None = None,
+    config_path: Path | None = None,
+    deployment=None,
 ) -> tuple[int, dict]:
     """Run the isolated restore content check.
 
-    ``external_checks`` allows tests to substitute the trusted eternalctl
-    invocations; production always delegates to ``bin/eternalctl`` (no
-    admission logic is reimplemented here).
+    ``external_checks`` and ``deployment`` allow fixture tests to substitute
+    trusted CLI checks and the configured deployment. Production resolves the
+    same host-local configuration as eternalctl.
     """
     external_checks = external_checks or {}
     evidence: dict = {
@@ -621,113 +640,169 @@ def run_restore_acceptance(
     if runner is None:
         runner = DockerRunner(docker_host)
 
+    if deployment is None:
+        config_path = config_path or DEFAULT_ETERNAL_CONFIG
+        lib_dir = Path(__file__).resolve().parents[2] / "lib"
+        if str(lib_dir) not in sys.path:
+            sys.path.insert(0, str(lib_dir))
+        try:
+            from eternal.chronos import ChronosDeployment
+
+            deployment = ChronosDeployment(config_path)
+        except Exception as exc:
+            raise RestoreError(f"trusted ChronosGraph configuration could not be loaded: {type(exc).__name__}") from None
+
+    configured_live = Path(deployment.data_dir).resolve()
+    configured_backup = Path(deployment.backup_dir).resolve()
+    configured_credentials = Path(deployment.cred_dir).resolve()
+    if live_data_dir.resolve() != configured_live:
+        raise RestoreError("--live-data-dir does not match configured CHRONOS_DATA_DIR")
+    if backup_dir is not None and backup_dir.resolve() != configured_backup:
+        raise RestoreError("--backup-dir does not match configured CHRONOS_BACKUP_DIR")
+    if credentials_dir.resolve() != configured_credentials:
+        raise RestoreError("--credentials-dir does not match configured CHRONOS_CREDENTIALS_DIR")
+    if manifest.resolve() != backup.with_suffix(".json").resolve():
+        raise RestoreError("--manifest must be the manifest paired with --backup")
+    backup_dir = configured_backup
+    if docker_host != ROOTFUL_DOCKER_HOST:
+        raise RestoreError(f"--docker-host must be {ROOTFUL_DOCKER_HOST}")
+
     admission_ok = external_checks.get("admission_check") or (
-        lambda: run_eternalctl(["chronos-graph", "admission-check", "--action", "restore", "--image", image_id])
+        lambda: run_eternalctl(
+            [
+                "chronos-graph",
+                "--config",
+                str(config_path or deployment.config_path),
+                "admission-check",
+                "--action",
+                "restore",
+                "--image",
+                image_id,
+            ]
+        )
     )
-    verify_backup_ok = external_checks.get("verify_backup") or (lambda: run_eternalctl(["chronos-graph", "verify-backup", str(backup)]))
+    verify_backup_ok = external_checks.get("verify_backup") or (
+        lambda: run_eternalctl(
+            [
+                "chronos-graph",
+                "--config",
+                str(config_path or deployment.config_path),
+                "verify-backup",
+                str(backup),
+            ]
+        )
+    )
     evidence["trusted_checks"] = {"tool": "eternalctl", "admission": "pending", "verify_backup": "pending"}
 
-    with operation_lock(restore_dir.parent / f"{restore_dir.name}.restore-acceptance.lock"):
-        verify_isolation(restore_dir, live_data_dir, backup_dir)
-        identity = verify_backup_identity(backup, manifest, restore_dir, live_data_dir, backup_dir)
-        evidence["backup_identity"] = identity
+    try:
+        operation_lock_context = deployment._op_lock()
+        lock_context = operation_lock_context
+        with lock_context:
+            verify_isolation(restore_dir, live_data_dir, backup_dir)
+            deployment.restore_acceptance_preflight(restore_dir, image_id, backup)
+            identity = verify_backup_identity(backup, manifest, restore_dir, live_data_dir, backup_dir)
+            evidence["backup_identity"] = identity
 
-        # Trusted admission and backup verification are delegated, never reimplemented.
-        admission_ok()
-        evidence["trusted_checks"]["admission"] = "PASS"
-        verify_backup_ok()
-        evidence["trusted_checks"]["verify_backup"] = "PASS"
+            # Trusted admission and backup verification are delegated, never reimplemented.
+            admission_ok()
+            evidence["trusted_checks"]["admission"] = "PASS"
+            verify_backup_ok()
+            evidence["trusted_checks"]["verify_backup"] = "PASS"
 
-        identity_record = verify_daemon_identity(runner)
-        evidence["daemon"] = identity_record
+            identity_record = verify_daemon_identity(runner)
+            evidence["daemon"] = identity_record
 
-        assert_no_active_container(runner, restore_dir)
+            assert_no_active_container(runner, restore_dir)
 
-        container_name = CONTAINER_NAME_PREFIX + secrets.token_hex(4)
-        evidence["container"] = {"name": container_name, "image": image_id, "pull": "never", "network": "none"}
-        try:
-            container_id = run_container(
-                runner,
-                container_name=container_name,
-                image_id=image_id,
-                restore_dir=restore_dir,
-                credentials_dir=credentials_dir,
-                memory_limit=memory_limit,
-                cpus=cpus,
-                pids_limit=pids_limit,
-            )
-        except RestoreError as exc:
-            # Failed create: no ownership evidence, so no removal by name (fail-closed).
-            evidence["container"]["created"] = False
-            evidence["container"]["error"] = str(exc)
-            evidence["container"]["cleanup"] = "skipped: no ownership evidence"
-            evidence["results"].append(
-                {"id": "R01", "name": "isolated restore content verified", "status": "FAIL", "detail": f"create failed: {exc}"}
-            )
-            evidence["ok"] = False
-            evidence["finished_at"] = _now()
-            evidence_file.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_write(evidence_file, json.dumps(evidence, indent=2) + "\n")
-            return 1, evidence
+            container_name = CONTAINER_NAME_PREFIX + secrets.token_hex(4)
+            evidence["container"] = {"name": container_name, "image": image_id, "pull": "never", "network": "none"}
+            try:
+                container_id = run_container(
+                    runner,
+                    container_name=container_name,
+                    image_id=image_id,
+                    restore_dir=restore_dir,
+                    credentials_dir=credentials_dir,
+                    memory_limit=memory_limit,
+                    cpus=cpus,
+                    pids_limit=pids_limit,
+                )
+            except RestoreError as exc:
+                # Failed create: no ownership evidence, so no removal by name (fail-closed).
+                evidence["container"]["created"] = False
+                evidence["container"]["error"] = str(exc)
+                evidence["container"]["cleanup"] = "skipped: no ownership evidence"
+                evidence["results"].append(
+                    {"id": "R01", "name": "isolated restore content verified", "status": "FAIL", "detail": f"create failed: {exc}"}
+                )
+                evidence["ok"] = False
+                evidence["finished_at"] = _now()
+                evidence_file.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write(evidence_file, json.dumps(evidence, indent=2) + "\n")
+                return 1, evidence
 
-        evidence["container"]["container_id"] = container_id
-        evidence["container"]["created"] = True
-        try:
-            ownership = verify_ownership(runner, container_id=container_id, container_name=container_name, image_id=image_id)
-            evidence["container"]["ownership"] = {key: ownership[key] for key in ("config_image", "image", "created")}
-        except RestoreError as exc:
-            # Without confirmed ownership the container is never stopped or removed.
-            evidence["container"]["cleanup"] = "skipped: ownership not confirmed"
-            evidence["container"]["error"] = str(exc)
-            evidence["results"].append(
-                {"id": "R01", "name": "isolated restore content verified", "status": "FAIL", "detail": f"ownership not confirmed: {exc}"}
-            )
-            evidence["ok"] = False
-            evidence["finished_at"] = _now()
-            evidence_file.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_write(evidence_file, json.dumps(evidence, indent=2) + "\n")
-            return 1, evidence
+            evidence["container"]["container_id"] = container_id
+            evidence["container"]["created"] = True
+            try:
+                ownership = verify_ownership(runner, container_id=container_id, container_name=container_name, image_id=image_id)
+                evidence["container"]["ownership"] = {key: ownership[key] for key in ("config_image", "image", "created")}
+            except RestoreError as exc:
+                # Without confirmed ownership the container is never stopped or removed.
+                evidence["container"]["cleanup"] = "skipped: ownership not confirmed"
+                evidence["container"]["error"] = str(exc)
+                evidence["results"].append(
+                    {"id": "R01", "name": "isolated restore content verified", "status": "FAIL", "detail": f"ownership not confirmed: {exc}"}
+                )
+                evidence["ok"] = False
+                evidence["finished_at"] = _now()
+                evidence_file.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write(evidence_file, json.dumps(evidence, indent=2) + "\n")
+                return 1, evidence
 
-        ok = False
-        cleanup: dict = {"container_id": container_id, "skipped": True}
-        try:
-            health = wait_healthy(runner, container_id, ready_timeout)
-            evidence["container"]["health"] = health
-            probe = run_content_probe(
-                runner,
-                container_id=container_id,
-                marker=marker,
-                project=project,
-                top_k=top_k,
-                token=token,
-                http_timeout=http_timeout,
-                exec_timeout=exec_timeout,
-            )
-            ok, detail = evaluate_probe(probe, memory_id)
-            evidence["probe"] = probe
-            evidence["results"].append(
-                {"id": "R01", "name": "isolated restore content verified", "status": "PASS" if ok else "FAIL", "detail": detail}
-            )
-        except RestoreError as exc:
-            evidence["results"].append(
-                {"id": "R01", "name": "isolated restore content verified", "status": "FAIL", "detail": f"{exc}"}
-            )
-        finally:
-            cleanup = attempt_cleanup(runner, container_id)
-            evidence["container"]["cleanup"] = cleanup
+            ok = False
+            cleanup: dict = {"container_id": container_id, "skipped": True}
+            try:
+                health = wait_healthy(runner, container_id, ready_timeout)
+                evidence["container"]["health"] = health
+                probe = run_content_probe(
+                    runner,
+                    container_id=container_id,
+                    marker=marker,
+                    project=project,
+                    top_k=top_k,
+                    token=token,
+                    http_timeout=http_timeout,
+                    exec_timeout=exec_timeout,
+                )
+                ok, detail = evaluate_probe(probe, memory_id)
+                evidence["probe"] = probe
+                evidence["results"].append(
+                    {"id": "R01", "name": "isolated restore content verified", "status": "PASS" if ok else "FAIL", "detail": detail}
+                )
+            except RestoreError as exc:
+                evidence["results"].append(
+                    {"id": "R01", "name": "isolated restore content verified", "status": "FAIL", "detail": f"{exc}"}
+                )
+            finally:
+                cleanup = attempt_cleanup(runner, container_id)
+                evidence["container"]["cleanup"] = cleanup
 
-        cleanup_record = cleanup if isinstance(cleanup, dict) else {}
-        cleanup_failed = not (cleanup_record.get("stopped") and cleanup_record.get("removed")) or bool(cleanup_record.get("failed"))
-        if cleanup_failed:
-            evidence["results"].append(
-                {
-                    "id": "R02",
-                    "name": "cleanup completed without leaving the container",
-                    "status": "FAIL",
-                    "detail": "cleanup failed; the backup, restored database and evidence are preserved",
-                }
-            )
-        evidence["ok"] = ok and not cleanup_failed
+            cleanup_record = cleanup if isinstance(cleanup, dict) else {}
+            cleanup_failed = not (cleanup_record.get("stopped") and cleanup_record.get("removed")) or bool(cleanup_record.get("failed"))
+            if cleanup_failed:
+                evidence["results"].append(
+                    {
+                        "id": "R02",
+                        "name": "cleanup completed without leaving the container",
+                        "status": "FAIL",
+                        "detail": "cleanup failed; the backup, restored database and evidence are preserved",
+                    }
+                )
+            evidence["ok"] = ok and not cleanup_failed
+    except Exception as exc:
+        if any(base.__name__ == "EternalError" for base in exc.__class__.__mro__):
+            raise RestoreError(f"eternalctl service lock or restore validation refused: {exc}") from None
+        raise
     evidence["finished_at"] = _now()
     evidence_file.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write(evidence_file, json.dumps(evidence, indent=2) + "\n")
