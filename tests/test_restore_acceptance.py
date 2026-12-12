@@ -90,6 +90,22 @@ class DockerArgumentTests(TempDirTestCase):
                 runner.run(["run", "--label", "value;unexpected"])
         spawn.assert_not_called()
 
+    def test_runner_spawns_only_canonicalized_arguments(self) -> None:
+        class StringSubclass(str):
+            pass
+
+        runner = restore.DockerRunner("unix:///run/docker.sock")
+        with patch.object(
+            restore.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["docker", "run"], 0, b"", b""),
+        ) as spawn:
+            runner.run(["run", StringSubclass("safe-argument")])
+
+        spawned_argv = spawn.call_args.args[0]
+        self.assertEqual(spawned_argv, ["docker", "run", "safe-argument"])
+        self.assertIs(type(spawned_argv[-1]), str)
+
 
 def _ok_pass() -> None:
     return None

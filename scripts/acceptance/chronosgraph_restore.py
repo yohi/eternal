@@ -170,13 +170,15 @@ class DockerRunner:
         input_bytes: bytes | None = None,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess:
-        if (
-            not args
-            or args[0] not in DOCKER_SUBCOMMANDS
-            or any(not isinstance(arg, str) or DOCKER_ARG_PATTERN.fullmatch(arg) is None for arg in args)
-        ):
+        safe_args: list[str] = []
+        for arg in args:
+            match = DOCKER_ARG_PATTERN.fullmatch(arg) if isinstance(arg, str) else None
+            if match is None:
+                raise RestoreError("unsafe docker argument")
+            safe_args.append(match.group(0))
+        if not safe_args or safe_args[0] not in DOCKER_SUBCOMMANDS:
             raise RestoreError("unsafe docker argument")
-        argv = ["docker", *args]
+        argv = ["docker", *safe_args]
         self.calls.append(list(argv))
         result = subprocess.run(
             argv,
@@ -187,7 +189,7 @@ class DockerRunner:
             timeout=timeout or self.timeout,
         )
         if check and result.returncode != 0:
-            raise RestoreError(f"docker command failed: {' '.join(args[:3])} (code {result.returncode})")
+            raise RestoreError(f"docker command failed: {' '.join(safe_args[:3])} (code {result.returncode})")
         return result
 
     def runs(self) -> int:
