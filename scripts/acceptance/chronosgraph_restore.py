@@ -100,12 +100,23 @@ class RestoreError(Exception):
     """Verification or configuration error; exit code 2."""
 
 
-def _check_path_arg(name: str, value: Path | None) -> None:
-    """CLI paths must be absolute, without '..' components (operator-supplied)."""
+def _check_path_arg(name: str, value: Path | None) -> Path | None:
+    """Return a canonical CLI path only when it stays inside the working directory."""
     if value is None:
-        return
+        return None
     if not value.is_absolute() or ".." in value.parts:
         raise RestoreError(f"{name} must be an absolute path without '..' components")
+    if value.is_symlink():
+        raise RestoreError(f"{name} must not be a symlink")
+    try:
+        root = os.path.realpath(os.getcwd())
+        resolved = os.path.realpath(value)
+    except (OSError, RuntimeError) as exc:
+        raise RestoreError(f"{name} cannot be resolved: {type(exc).__name__}") from None
+    root_prefix = root if root.endswith(os.sep) else root + os.sep
+    if resolved != root and not resolved.startswith(root_prefix):
+        raise RestoreError(f"{name} must resolve inside the working directory")
+    return Path(resolved)
 
 
 def _validate_timeout(name: str, timeout: float) -> float:
@@ -747,7 +758,10 @@ def _read_token_file(path: Path) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="ChronosGraph restore content acceptance (isolated copy, fixed image; live service untouched)."
+        description=(
+            "ChronosGraph restore content acceptance (isolated copy, fixed image; live service untouched). "
+            "All file paths must resolve within the current working directory."
+        )
     )
     parser.add_argument("--backup", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True, help="backup manifest (.json) next to the backup")
@@ -803,18 +817,15 @@ def main(argv: list[str] | None = None) -> int:
         ):
             if re.fullmatch(pattern, value) is None:
                 raise RestoreError(f"{name} does not match {pattern!r}")
-        for name, value in (
-            ("--backup", args.backup),
-            ("--manifest", args.manifest),
-            ("--restore-dir", args.restore_dir),
-            ("--live-data-dir", args.live_data_dir),
-            ("--backup-dir", args.backup_dir),
-            ("--credentials-dir", args.credentials_dir),
-            ("--d4-evidence", args.d4_evidence),
-            ("--evidence-file", args.evidence_file),
-            ("--token-file", args.token_file),
-        ):
-            _check_path_arg(name, value)
+        args.backup = _check_path_arg("--backup", args.backup)
+        args.manifest = _check_path_arg("--manifest", args.manifest)
+        args.restore_dir = _check_path_arg("--restore-dir", args.restore_dir)
+        args.live_data_dir = _check_path_arg("--live-data-dir", args.live_data_dir)
+        args.backup_dir = _check_path_arg("--backup-dir", args.backup_dir)
+        args.credentials_dir = _check_path_arg("--credentials-dir", args.credentials_dir)
+        args.d4_evidence = _check_path_arg("--d4-evidence", args.d4_evidence)
+        args.evidence_file = _check_path_arg("--evidence-file", args.evidence_file)
+        args.token_file = _check_path_arg("--token-file", args.token_file)
         ready_timeout = _validate_timeout("--ready-timeout", args.ready_timeout)
         http_timeout = _validate_timeout("--http-timeout", args.http_timeout)
         exec_timeout = _validate_timeout("--exec-timeout", args.exec_timeout)

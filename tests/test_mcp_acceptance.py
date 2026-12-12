@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import threading
@@ -184,13 +185,25 @@ class MockChronosHandler(BaseHTTPRequestHandler):
             self._ok({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Invalid request"}})
 
 
-def run_script(*args: str, stdin: str | None = None, timeout: float = 60.0) -> subprocess.CompletedProcess:
+def run_script(
+    *args: str,
+    stdin: str | None = None,
+    timeout: float = 60.0,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess:
+    if cwd is None:
+        for flag in ("--token-file", "--evidence-dir", "--logs-file", "--probe-file"):
+            if flag in args:
+                candidate = Path(args[args.index(flag) + 1])
+                cwd = candidate if candidate.is_dir() else candidate.parent
+                break
     return subprocess.run(
         [sys.executable, str(SCRIPT), *args],
         input=stdin,
         capture_output=True,
         text=True,
         timeout=timeout,
+        cwd=cwd,
     )
 
 
@@ -455,6 +468,24 @@ class MCPAcceptanceTests(TempDirTestCase):
                 "--evidence-dir", str(self.tmp / "d6-ok"),
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_token_file_outside_working_directory_is_refused(self) -> None:
+        with MockServer() as mock_server:
+            work = self.tmp / "work"
+            outside = self.tmp / "outside"
+            work.mkdir()
+            outside.mkdir()
+            token_file = outside / "token"
+            token_file.write_text(TEST_TOKEN, encoding="utf-8")
+            token_file.chmod(0o600)
+            result = run_script(
+                "--url", _url(mock_server.port),
+                "--token-file", str(token_file),
+                cwd=work,
+            )
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("working directory", result.stderr)
 
     def test_invalid_timeouts_refused(self) -> None:
         for value in ("0", "-1", "inf", "nan"):

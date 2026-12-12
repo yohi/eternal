@@ -41,6 +41,30 @@ def _load_module():
 restore = _load_module()
 
 
+class CliPathTests(TempDirTestCase):
+    def test_cli_path_must_resolve_inside_working_directory(self) -> None:
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        path = outside / "evidence.json"
+        work = self.tmp / "work"
+        work.mkdir()
+
+        with patch("pathlib.Path.cwd", return_value=work):
+            with self.assertRaisesRegex(restore.RestoreError, "working directory"):
+                restore._check_path_arg("--evidence-file", path)
+
+    def test_cli_path_rejects_symlink_escape(self) -> None:
+        work = self.tmp / "work"
+        outside = self.tmp / "outside"
+        work.mkdir()
+        outside.mkdir()
+        (work / "escape").symlink_to(outside, target_is_directory=True)
+
+        with patch("pathlib.Path.cwd", return_value=work):
+            with self.assertRaisesRegex(restore.RestoreError, "working directory"):
+                restore._check_path_arg("--evidence-file", work / "escape" / "evidence.json")
+
+
 def _ok_pass() -> None:
     return None
 
@@ -661,6 +685,7 @@ class RestoreAcceptanceTests(TempDirTestCase):
             capture_output=True,
             text=True,
             timeout=30,
+            cwd=self.tmp,
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("REFUSED", result.stderr)
@@ -687,6 +712,7 @@ class RestoreAcceptanceTests(TempDirTestCase):
             capture_output=True,
             text=True,
             timeout=30,
+            cwd=self.tmp,
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("0600", result.stderr)

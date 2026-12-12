@@ -125,6 +125,27 @@ def _read_token_file(path: Path) -> str:
         raise AcceptanceError(f"token file unreadable: {type(exc).__name__}") from None
 
 
+def _check_path_arg(name: str, value: Path | None) -> Path | None:
+    """Return a canonical CLI path only when it stays inside the working directory."""
+    if value is None:
+        return None
+    if not value.is_absolute() or ".." in value.parts:
+        raise AcceptanceError(f"{name} must be an absolute path without '..' components")
+    if value.is_symlink():
+        if name == "--token-file":
+            raise AcceptanceError("--token-file must be a regular file (no symlinks)")
+        raise AcceptanceError(f"{name} must not be a symlink")
+    try:
+        root = os.path.realpath(os.getcwd())
+        resolved = os.path.realpath(value)
+    except (OSError, RuntimeError) as exc:
+        raise AcceptanceError(f"{name} cannot be resolved: {type(exc).__name__}") from None
+    root_prefix = root if root.endswith(os.sep) else root + os.sep
+    if resolved != root and not resolved.startswith(root_prefix):
+        raise AcceptanceError(f"{name} must resolve inside the working directory")
+    return Path(resolved)
+
+
 class MCPClient:
     """Minimal stateless Streamable-HTTP MCP client (JSON responses)."""
 
@@ -718,7 +739,12 @@ def _read_token(args: argparse.Namespace) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="ChronosGraph MCP acceptance client (synthetic only; loopback only).")
+    parser = argparse.ArgumentParser(
+        description=(
+            "ChronosGraph MCP acceptance client (synthetic only; loopback only). "
+            "All file paths must resolve within the current working directory."
+        )
+    )
     parser.add_argument("--url", required=True, help="e.g. http://127.0.0.1:8765/mcp")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--token-file", type=Path, help="path to the token file (a 0600 regular file owned by the invoking user)")
@@ -751,6 +777,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        args.token_file = _check_path_arg("--token-file", args.token_file)
+        args.evidence_dir = _check_path_arg("--evidence-dir", args.evidence_dir)
+        args.logs_file = _check_path_arg("--logs-file", args.logs_file)
+        args.probe_file = _check_path_arg("--probe-file", args.probe_file)
         if args.probe_file is not None or args.probe_stdin:
             if args.allow_write or args.resume_marker or args.evidence_dir is not None:
                 raise AcceptanceError("probe mode is read-only; --allow-write, --resume-marker and --evidence-dir do not apply")
