@@ -743,6 +743,19 @@ def _atomic_write(path: Path, text: str) -> None:
 
 
 def _read_token_file(path: Path) -> str:
+    if not path.is_absolute() or ".." in path.parts:
+        raise RestoreError("token file path must be absolute and contain no '..' components")
+    if path.is_symlink():
+        raise RestoreError("token file must be a regular file (no symlinks or special files)")
+    try:
+        root = os.path.realpath(os.getcwd())
+        resolved = os.path.realpath(path)
+    except (OSError, RuntimeError) as exc:
+        raise RestoreError(f"token file path cannot be resolved: {type(exc).__name__}") from None
+    root_prefix = root if root.endswith(os.sep) else root + os.sep
+    if resolved != root and not resolved.startswith(root_prefix):
+        raise RestoreError("token file path must resolve inside the working directory")
+    path = Path(resolved)
     try:
         info = path.lstat()
     except OSError as exc:

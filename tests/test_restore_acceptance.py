@@ -64,6 +64,19 @@ class CliPathTests(TempDirTestCase):
             with self.assertRaisesRegex(restore.RestoreError, "working directory"):
                 restore._check_path_arg("--evidence-file", work / "escape" / "evidence.json")
 
+    def test_token_file_reader_rejects_path_outside_working_directory(self) -> None:
+        work = self.tmp / "work"
+        outside = self.tmp / "outside"
+        work.mkdir()
+        outside.mkdir()
+        token_file = outside / "token"
+        token_file.write_text(TOKEN, encoding="utf-8")
+        token_file.chmod(0o600)
+
+        with patch("os.getcwd", return_value=str(work)):
+            with self.assertRaisesRegex(restore.RestoreError, "working directory"):
+                restore._read_token_file(token_file)
+
 
 def _ok_pass() -> None:
     return None
