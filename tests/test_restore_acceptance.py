@@ -78,6 +78,19 @@ class CliPathTests(TempDirTestCase):
                 restore._read_token_file(token_file)
 
 
+class DockerArgumentTests(TempDirTestCase):
+    def test_runner_rejects_shell_metacharacters_before_spawning_docker(self) -> None:
+        runner = restore.DockerRunner("unix:///run/docker.sock")
+        with patch.object(
+            restore.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["docker", "run"], 0, b"", b""),
+        ) as spawn:
+            with self.assertRaisesRegex(restore.RestoreError, "unsafe docker argument"):
+                runner.run(["run", "--label", "value;unexpected"])
+        spawn.assert_not_called()
+
+
 def _ok_pass() -> None:
     return None
 
@@ -284,9 +297,17 @@ class RestoreAcceptanceTests(TempDirTestCase):
         # F-103: every proven D-5 runtime flag is present.
         for flag in ("--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true"):
             self.assertIn(flag, run_args)
-        idx = {name: run_args.index(name) for name in ("--user", "--tmpfs", "--memory", "--memory-swap", "--cpus", "--pids-limit", "--stop-timeout")}
+        idx = {name: run_args.index(name) for name in ("--user", "--memory", "--memory-swap", "--cpus", "--pids-limit", "--stop-timeout")}
         self.assertEqual(run_args[idx["--user"] + 1], f"{restore.RESTORED_UID}:{restore.RESTORED_GID}")
-        self.assertEqual(run_args[idx["--tmpfs"] + 1], "/tmp:rw,nosuid,nodev,size=1g")
+        tmpfs_mounts = [run_args[i + 1] for i, flag in enumerate(run_args) if flag == "--tmpfs"]
+        self.assertIn("/tmp:rw,nosuid,nodev,size=1g", tmpfs_mounts)
+        self.assertIn(
+            (
+                f"/run/eternal-probe:rw,nosuid,nodev,noexec,size=16m,mode=0700,"
+                f"uid={restore.RESTORED_UID},gid={restore.RESTORED_GID}"
+            ),
+            tmpfs_mounts,
+        )
         self.assertEqual(run_args[idx["--memory"] + 1], "6g")
         self.assertEqual(run_args[idx["--memory-swap"] + 1], "6g")
         self.assertEqual(run_args[idx["--stop-timeout"] + 1], "60")
@@ -327,10 +348,10 @@ class RestoreAcceptanceTests(TempDirTestCase):
             runner.inputs[probe_input_index],
             f"{TOKEN}\n{json.dumps({'query': MARKER, 'project': PROJECT, 'top_k': 10})}\n".encode(),
         )
-        # the client script was copied into the container's /tmp tmpfs
+        # The client script is copied into its private, non-world-writable tmpfs.
         cp_calls = [argv for argv in runner.calls if argv[0] == "cp"]
         self.assertEqual(len(cp_calls), 1)
-        self.assertIn("/tmp/", cp_calls[0][2])
+        self.assertIn("/run/eternal-probe/", cp_calls[0][2])
 
         # Cleanup: graceful stop first, then rm by captured ID (never -f, never by name).
         stop_calls = [argv for argv in runner.calls if argv[0] == "stop"]

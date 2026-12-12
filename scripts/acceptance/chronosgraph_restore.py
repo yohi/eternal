@@ -87,6 +87,7 @@ DEFAULT_EXEC_TIMEOUT = 90.0  # must exceed the full in-container HTTP sequence
 DEFAULT_STOP_TIMEOUT = 60
 CLIENT_SCRIPT_NAME = "chronosgraph_mcp.py"
 INNER_URL = "http://127.0.0.1:8765/mcp"
+PROBE_TMP_DIR = "/run/eternal-probe"
 RESTORED_UID = 10001
 RESTORED_GID = 10001
 RESTORED_MODE = 0o600
@@ -94,6 +95,8 @@ MEMORY_LIMIT_PATTERN = r"\d+([bkmg])?"
 CPUS_PATTERN = r"\d+(\.\d+)?"
 PIDS_PATTERN = r"\d+"
 HEX64 = frozenset("0123456789abcdef")
+DOCKER_SUBCOMMANDS = frozenset({"cp", "exec", "info", "inspect", "ps", "rm", "run", "stop"})
+DOCKER_ARG_PATTERN = re.compile(r"^[A-Za-z0-9_./:@,={}*|+ -]+$")
 
 
 class RestoreError(Exception):
@@ -167,6 +170,12 @@ class DockerRunner:
         input_bytes: bytes | None = None,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess:
+        if (
+            not args
+            or args[0] not in DOCKER_SUBCOMMANDS
+            or any(not isinstance(arg, str) or DOCKER_ARG_PATTERN.fullmatch(arg) is None for arg in args)
+        ):
+            raise RestoreError("unsafe docker argument")
         argv = ["docker", *args]
         self.calls.append(list(argv))
         result = subprocess.run(
@@ -390,6 +399,8 @@ def run_container(
         "--read-only",
         "--tmpfs",
         "/tmp:rw,nosuid,nodev,size=1g",
+        "--tmpfs",
+        f"{PROBE_TMP_DIR}:rw,nosuid,nodev,noexec,size=16m,mode=0700,uid={RESTORED_UID},gid={RESTORED_GID}",
         "--user",
         f"{RESTORED_UID}:{RESTORED_GID}",
         "--memory",
@@ -491,7 +502,7 @@ def run_content_probe(
     script_in_container = f"{CONTAINER_NAME_PREFIX}{secrets.token_hex(8)}.mcp.py"
     # The client script is copied into the container's private /tmp tmpfs; the
     # token and the probe payload are piped over stdin, never via host files.
-    runner.run(["cp", str(client_script), f"{container_id}:/tmp/{script_in_container}"])
+    runner.run(["cp", str(client_script), f"{container_id}:{PROBE_TMP_DIR}/{script_in_container}"])
     try:
         result = runner.run(
             [
@@ -499,7 +510,7 @@ def run_content_probe(
                 "-i",
                 container_id,
                 "/app/.venv/bin/python",
-                f"/tmp/{script_in_container}",
+                f"{PROBE_TMP_DIR}/{script_in_container}",
                 "--url",
                 INNER_URL,
                 "--token-stdin",
