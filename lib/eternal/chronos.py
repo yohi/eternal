@@ -223,6 +223,7 @@ class ChronosDeployment:
     def compose_env(self, image_tag: str) -> dict[str, str]:
         c = self.cfg
         return {
+            "DOCKER_HOST": "unix:///var/run/docker.sock",
             "CHRONOS_IMAGE": image_tag,
             "CHRONOS_REMOTE_ALLOWED_HOSTS": self.remote_allowed_hosts(),
             "CHRONOS_ALLOWED_ORIGINS": c["CHRONOS_ALLOWED_ORIGINS"],
@@ -835,6 +836,48 @@ class ChronosDeployment:
             self.state.save(data)
             info("isolated restore prepared; run 'restore-check' and switch CHRONOS_DATA_DIR only by explicit Owner action")
 
+    def restore_acceptance_preflight(
+        self,
+        target_dir: Path,
+        image_id: str,
+        backup: Path | None = None,
+    ) -> dict[str, Any]:
+        """Validate an isolated restore target while the caller holds the service lock."""
+        if not is_image_id(image_id):
+            raise EternalError("no artifact selected; pass --image <sha256:...> from a recorded build")
+        data = self.state.load()
+        artifact = self._artifact(data, image_id)
+        if ops.path_inside(target_dir, self.data_dir) or ops.path_inside(self.data_dir, target_dir):
+            raise EternalError("restore-check must not use the live data directory")
+        if ops.path_inside(target_dir, self.backup_dir) or ops.path_inside(self.backup_dir, target_dir):
+            raise EternalError("restore target must be isolated from the backup directory")
+        if ops.path_inside(target_dir, self.cred_dir) or ops.path_inside(self.cred_dir, target_dir):
+            raise EternalError("restore target must be isolated from the credentials directory")
+        if ops.path_inside(target_dir, REPO_ROOT) or ops.path_inside(REPO_ROOT, target_dir):
+            raise EternalError("restore target must be isolated from the Git tree")
+        checks = Checks()
+        check_owner_mode(
+            checks,
+            target_dir,
+            "restore target",
+            uid=self.host.runtime_uid,
+            gid=self.host.runtime_gid,
+            mode=0o700,
+        )
+        self.check_registry(checks)
+        checks.raise_if_failed()
+        if backup is not None:
+            if not ops.path_inside(backup, self.backup_dir):
+                raise EternalError("backup is outside the configured backup directory")
+            self.verify_backup(backup)
+        db = target_dir / DB_NAME
+        if not db.is_file() or db.is_symlink():
+            raise EternalError("restore-check target has no regular database file")
+        restored_schema = set(read_schema_versions(db))
+        if not restored_schema <= set(artifact["schemaVersions"]):
+            raise EternalError("restored data schema is newer than the selected artifact")
+        return artifact
+
     def restore_check(self, target_dir: Path, image_id: str | None = None) -> None:
         """Start an admitted artifact on restored data without network and wait for health."""
         with self._op_lock():
@@ -843,19 +886,7 @@ class ChronosDeployment:
             if not isinstance(selected, str) or not is_image_id(selected):
                 raise EternalError("no artifact selected; pass --image <sha256:...> from a recorded build")
             self._admit("restore", selected)
-            if ops.path_inside(target_dir, self.data_dir) or ops.path_inside(self.data_dir, target_dir):
-                raise EternalError("restore-check must not use the live data directory")
-            checks = Checks()
-            check_owner_mode(checks, target_dir, "restore target", uid=self.host.runtime_uid, gid=self.host.runtime_gid, mode=0o700)
-            self.check_registry(checks)
-            checks.raise_if_failed()
-            artifact = self._artifact(data, selected)
-            db = target_dir / DB_NAME
-            if not db.is_file():
-                raise EternalError("restore-check target has no database file")
-            restored_schema = set(read_schema_versions(db))
-            if not restored_schema <= set(artifact["schemaVersions"]):
-                raise EternalError("restored data schema is newer than the selected artifact")
+            self.restore_acceptance_preflight(target_dir, selected)
             name = "eternal-chronos-restore-check"
             runner = self.host.runner
             ready_timeout = float(self.cfg["CHRONOS_READY_TIMEOUT_SECONDS"])
