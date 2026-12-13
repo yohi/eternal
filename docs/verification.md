@@ -87,13 +87,13 @@ contract gate were not changed.
 ## Host Identity Evidence binding implementation
 
 The checks below apply to implementation commit
-`fe0d6aa81593a8474c661a77ac42478612b48f69`, on top of the approved
+`4576820bb8827187457af52c54edcb9783e76875`, on top of the approved
 starting PR head `c98df6c4912a33bc595d13241ce990f35d822dc5`. Tests ran against
 the exact tracked code tree committed there. This record is a later
 documentation-only commit.
 
 ```yaml
-tested_commit: fe0d6aa81593a8474c661a77ac42478612b48f69
+tested_commit: 4576820bb8827187457af52c54edcb9783e76875
 targeted_regression_tests:
   result: OBSERVED_PASS
   command: "cd tests && PYTHONPATH=../lib python3 -m unittest test_ingress test_ingress_host -v"
@@ -123,6 +123,10 @@ target_evidence:
 gateway_binding:
   result: OBSERVED_PASS
   scope: "Owner-confirmed digest bound to current Gateway plan; stale/changed evidence, challenge, plan and expiry refused"
+sonarcloud:
+  previous_head: "OBSERVED_FAIL: SSRF taint finding on manifest-controlled port, execute() complexity, and two exception-test findings"
+  correction: "Loopback readiness port is fixed and validated; CLI dispatch split into focused handlers; exception test setup moved outside assertRaises"
+  current_head: NOT_RUN
 forwarding_activation: BLOCKED
 live_host_apply: NOT_RUN
 isolated_host_apply: NOT_RUN
