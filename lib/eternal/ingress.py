@@ -95,17 +95,24 @@ def _validate_upstream(value: Any) -> None:
     _port(upstream["port"], "upstream.port")
     if not upstream["path"].startswith("/") or "?" in upstream["path"] or "#" in upstream["path"]:
         raise IngressError("upstream.path must be an absolute path without query or fragment")
-    if upstream["product"] == "nexus" and upstream["contract"] != "cloudflare-tunnel-excluded":
-        raise IngressError("Nexus v3.0.0 contract excludes Cloudflare Tunnel")
-    if upstream["product"] == "nexus" and not re.fullmatch(r"/w/[a-z0-9][a-z0-9-]{0,62}/mcp", upstream["path"]):
-        raise IngressError("Nexus endpoint must use /w/<workspace>/mcp")
     if not isinstance(upstream["hostHeader"], str) or not upstream["hostHeader"]:
         raise IngressError("upstream Host header contract is required")
-    if upstream["product"] == "nexus" and (
-        not isinstance(upstream["externalHost"], str)
-        or not HOSTNAME.fullmatch(upstream["externalHost"])
-    ):
+    if upstream["product"] == "nexus":
+        _validate_nexus_upstream(upstream)
+    else:
+        _validate_chronos_upstream(upstream)
+
+
+def _validate_nexus_upstream(upstream: dict[str, Any]) -> None:
+    if upstream["contract"] != "cloudflare-tunnel-excluded":
+        raise IngressError("Nexus v3.0.0 contract excludes Cloudflare Tunnel")
+    if not re.fullmatch(r"/w/[a-z0-9][a-z0-9-]{0,62}/mcp", upstream["path"]):
+        raise IngressError("Nexus endpoint must use /w/<workspace>/mcp")
+    if not isinstance(upstream["externalHost"], str) or not HOSTNAME.fullmatch(upstream["externalHost"]):
         raise IngressError("Nexus externalHost must be an explicit DNS hostname")
+
+
+def _validate_chronos_upstream(upstream: dict[str, Any]) -> None:
     if upstream["product"] == "chronos-graph" and upstream["externalHost"] is not None:
         raise IngressError("ChronosGraph does not define the Nexus externalHost contract")
     if upstream["product"] == "chronos-graph" and upstream["path"] != "/mcp":

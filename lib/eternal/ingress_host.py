@@ -617,14 +617,11 @@ def effective(config: dict[str, Any], manifest: dict[str, Any], runner: Runner,
 
 
 def verify_restrictions(config: dict[str, Any], manifest: dict[str, Any], runner: Runner) -> None:
-    values = {
-        key: value
-        for key, value in (
-            line.split(" ", 1)
-            for line in effective(config, manifest, runner).splitlines()
-            if " " in line
-        )
-    }
+    values = {}
+    for line in effective(config, manifest, runner).splitlines():
+        if " " in line:
+            option, value = line.split(" ", 1)
+            values[option] = value
     expected = {
         "authenticationmethods": "publickey", "pubkeyauthentication": "yes",
         "passwordauthentication": "no", "kbdinteractiveauthentication": "no",
@@ -720,7 +717,7 @@ def apply(config: dict[str, Any], manifest: dict[str, Any], role: str, approved:
                 _activate_gateway(config, manifest, runner, progress)
             write_new(BASE / config["service"] / f"{role}.receipt.json", plan["identity"] + "\n", 0o600)
         except BaseException:
-            _recover_failed_apply(config, manifest, role, runner, created, files, progress)
+            _recover_failed_apply(config, role, runner, created, files, progress)
             raise
         return "PREPARED"
 
@@ -763,7 +760,6 @@ def _activate_gateway(
 
 def _recover_failed_apply(
     config: dict[str, Any],
-    manifest: dict[str, Any],
     role: str,
     runner: Runner,
     created: list[Path],

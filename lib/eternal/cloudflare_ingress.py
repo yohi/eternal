@@ -88,10 +88,10 @@ class CloudflareReadOnly:
         )
         try:
             response = self._requester(request, self._timeout)
-        except HTTPError as exc:
-            exc.close()
-            raise IngressError(f"Cloudflare API request failed (HTTP {exc.code})") from None
-        except OSError:
+        except OSError as exc:
+            if isinstance(exc, HTTPError):
+                exc.close()
+                raise IngressError(f"Cloudflare API request failed (HTTP {exc.code})") from None
             raise IngressError("Cloudflare API request failed (network or TLS error)") from None
         if not isinstance(response, dict) or response.get("success") is not True:
             raise IngressError("Cloudflare API reported an unsuccessful request")
