@@ -17,7 +17,7 @@ readonly GATEWAY_SSH_PORT="22423"
 readonly LAB_USER="eternal-lab"
 readonly LAB_ROOT="${XDG_DATA_HOME:-"$HOME/.local/share"}/eternal-isolated-lab"
 readonly OWNERSHIP_MARKER="$LAB_ROOT/.eternal-isolated-lab-owned"
-readonly TARGET_RAM_MB=3072
+readonly TARGET_RAM_MB=8192
 readonly GATEWAY_RAM_MB=2048
 
 fail() {
@@ -153,8 +153,8 @@ create() {
     [[ -r /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg ]] \
         || fail "Ubuntu cloud-image signing keyring is unavailable"
     [[ "$(nproc)" -ge 6 ]] || fail "fewer than 6 host CPUs are available"
-    [[ "$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)" -ge 8388608 ]] \
-        || fail "less than 8 GiB host memory is available"
+    [[ "$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)" -ge 12582912 ]] \
+        || fail "less than 12 GiB host memory is available"
     [[ "$(df -Pk "$HOME" | awk 'NR == 2 {print $4}')" -ge 41943040 ]] \
         || fail "less than 40 GiB host disk space is available"
     if [[ -e "$LAB_ROOT" ]]; then

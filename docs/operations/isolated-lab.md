@@ -15,10 +15,11 @@ mounted into either guest.
 ## Host budget and prerequisites
 
 The script requires QEMU, `qemu-img`, `genisoimage`, GnuPG, curl, OpenSSH, and
-at least 6 logical CPUs, 8 GiB available memory, and 40 GiB free disk space.
-Current initial allocation is 2 vCPUs / 3 GiB RAM / 32 GiB virtual disk for
-Target and 1 vCPU / 2 GiB RAM / 16 GiB virtual disk for Gateway. The virtual
-disk sizes are maxima; qcow2 allocation grows with use.
+at least 6 logical CPUs, 12 GiB available memory, and 40 GiB free disk space.
+Current initial allocation is 2 vCPUs / 8 GiB RAM / 32 GiB virtual disk for
+Target and 1 vCPU / 2 GiB RAM / 16 GiB virtual disk for Gateway. The Target
+allocation accommodates ChronosGraph's 6 GiB runtime memory limit plus guest
+overhead. The virtual disk sizes are maxima; qcow2 allocation grows with use.
 
 No Host packages, groups, sudoers, socket permissions, bridges, or firewall
 rules are changed. The only download is the official Ubuntu 26.04 cloud image,
