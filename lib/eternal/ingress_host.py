@@ -1,15 +1,16 @@
 """Create-only Host preparation for the measured private ChronosGraph topology.
 
 No public ingress, Cloudflare mutation, Origin start or existing-resource import.
-The gateway installs its bundle, starts the dedicated guard/IP and loopback
-SSH forward, and validates proxy configuration. It does not start Caddy.
-A separate runtime acceptance step must precede Origin activation.
+The gateway installs its bundle and dedicated guard/IP but leaves SSH forwarding
+inactive. Owner-mediated Target Evidence can be bound to a read-only Gateway
+plan; no trusted isolated execution boundary currently authorizes activation.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import datetime as dt
 import grp
 import hashlib
 import http.client
@@ -34,6 +35,7 @@ ETERNAL_CONFIG_DIR = Path("/etc/eternal")
 HOST_CONFIG_FILE = ETERNAL_CONFIG_DIR / "host.json"
 SYSTEMD_DIR = Path("/etc/systemd/system")
 SSHD_BIN = "/usr/sbin/sshd"
+SSH_KEYSCAN_BIN = "/usr/bin/ssh-keyscan"
 IP_BIN = "/usr/sbin/ip"
 NFT_BIN = "/usr/sbin/nft"
 SYSTEMCTL_BIN = "/usr/bin/systemctl"
@@ -51,6 +53,10 @@ USER = re.compile(r"[a-z_][a-z0-9_-]{0,30}")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,62}")
 SAFE_PATH = re.compile(r"/[A-Za-z0-9_./-]+")
 SHA = re.compile(r"[0-9a-f]{64}")
+LOGICAL_HOST_ID = re.compile(r"[a-z][a-z0-9-]{0,62}")
+CHALLENGE = SHA
+EVIDENCE_LIFETIME = dt.timedelta(minutes=15)
+EVIDENCE_CLOCK_SKEW = dt.timedelta(seconds=30)
 
 
 def require(ok: bool, message: str) -> None:
@@ -110,7 +116,10 @@ def validate(config: Any, manifest: dict[str, Any]) -> None:
     require(manifest["service"]["environment"] == "eternal-synthetic", "synthetic only")
     for role in ("gateway", "target"):
         h = config[role]
-        fields(h, {"hostname", "machineIdSha256", "address", "operator"})
+        fields(h, {"logicalHostId", "hostname", "machineIdSha256", "address", "operator"})
+        require(isinstance(h["logicalHostId"], str) and bool(LOGICAL_HOST_ID.fullmatch(h["logicalHostId"]))
+                and not re.fullmatch(r"[0-9a-f]{40}", h["logicalHostId"]),
+                "logical Host ID must be a stable non-physical identifier")
         require(isinstance(h["hostname"], str) and bool(NAME.fullmatch(h["hostname"])), "invalid Host name")
         require(isinstance(h["machineIdSha256"], str) and bool(SHA.fullmatch(h["machineIdSha256"])),
                 "Host identity hash required")
@@ -118,6 +127,9 @@ def validate(config: Any, manifest: dict[str, Any]) -> None:
                 and h["operator"] != "root", "non-root operator required")
         ipv4(h["address"])
     g, t = config["gateway"], config["target"]
+    require(t["logicalHostId"] == manifest["service"]["hostId"],
+            "manifest logical hostId differs from Target Host configuration")
+    require(g["logicalHostId"] != t["logicalHostId"], "gateway and target logical Host IDs must differ")
     for name in ("hostname", "machineIdSha256", "address"):
         require(g[name] != t[name], "gateway and target must be distinct")
     require(g["address"] == manifest["forwarding"]["sourceAddress"], "source address mismatch")
@@ -195,8 +207,8 @@ def render(config: dict[str, Any], manifest: dict[str, Any], role: str) -> dict[
         "-o UpdateHostKeys=no -o IdentitiesOnly=yes -o IdentityAgent=none -o ConnectTimeout=5 "
         "-o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 "
         f"-i {identity} -b {source} -L 127.0.0.1:{local}:127.0.0.1:{port} {user}@{target}\n"
-        "Restart=on-failure\nRestartSec=10\nNoNewPrivileges=yes\nPrivateTmp=yes\n"
-        "ProtectSystem=strict\nProtectHome=read-only\n[Install]\nWantedBy=multi-user.target\n"
+        "Restart=no\nNoNewPrivileges=yes\nPrivateTmp=yes\n"
+        "ProtectSystem=strict\nProtectHome=read-only\n"
     )
     # create rather than add: do not silently append to a foreign existing table.
     nft = (
@@ -373,12 +385,29 @@ def observe(config: dict[str, Any], manifest: dict[str, Any], role: str,
         current[str(path)] = None if data is None else sha(data)
     observed = {"host": host, "files": current}
     if role == "target":
-        pub = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()
-        require(key(" ".join(pub[:2])) == key(config["ssh"]["targetHostKey"]), "target Host key mismatch")
-        observed["admissionDigest"] = target_admission(manifest, host, runner)
+        pub = read_system(Path("/etc/ssh/ssh_host_ed25519_key.pub"))
+        require(pub is not None, "target SSH Host Key file is unavailable")
+        pub_parts = pub.decode("ascii", errors="strict").split()
+        require(key(" ".join(pub_parts[:2])) == key(config["ssh"]["targetHostKey"]),
+                "target Host key file differs from Host-local pin")
+        runtime = target_admission(manifest, host, runner)
+        observed["admissionDigest"] = runtime["admissionDigest"]
+        observed["runtimeIdentity"] = runtime
         observed["forwardUserExists"] = account(manifest["forwarding"]["user"])
         observed["forwardGroupExists"] = group_exists(manifest["forwarding"]["user"])
         run(runner, SSHD_BIN, "-t")
+        scanned = run(runner, SSH_KEYSCAN_BIN, "-T", "5", "-p", "22", "-t", "ed25519", host["address"])
+        keys = [
+            line.split() for line in scanned.splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
+        matches = [
+            key(" ".join(parts[1:3]))
+            for parts in keys
+            if len(parts) >= 3 and parts[0] == host["address"] and parts[1] == "ssh-ed25519"
+        ]
+        require(matches == [key(config["ssh"]["targetHostKey"])],
+                "running SSH Server Host Key differs from Host-local pin")
         observed["operatorEffective"] = sha(effective(config, manifest, runner, operator=True).encode())
     else:
         operator = pwd.getpwnam(host["operator"])
@@ -431,7 +460,7 @@ def gateway_admission(config: dict[str, Any], manifest: dict[str, Any]) -> None:
     require(record.get("exposure", {}).get("mode") == "cloudflare-home-gw", "Home GW exposure must be approved")
 
 
-def target_admission(manifest: dict[str, Any], host: dict[str, Any], runner: Runner) -> str:
+def target_admission(manifest: dict[str, Any], host: dict[str, Any], runner: Runner) -> dict[str, Any]:
     from .chronos import CONFIG_SCHEMA, ChronosDeployment, Host as ChronosHost
 
     path = Path("/etc/eternal/chronos-graph.env")
@@ -440,7 +469,7 @@ def target_admission(manifest: dict[str, Any], host: dict[str, Any], runner: Run
     cfg = parse_env_file(path, CONFIG_SCHEMA)
     require(cfg["ETERNAL_SERVICE_ID"] == "chronos-graph" and cfg["ETERNAL_HOST_ID"] == host["hostname"]
             and cfg["ETERNAL_ENVIRONMENT_ID"] == manifest["service"]["environment"]
-            and manifest["service"]["host"] == host["machineIdSha256"]
+            and manifest["service"]["hostId"] == host["logicalHostId"]
             and manifest["upstream"]["host"] == "127.0.0.1"
             and int(cfg["CHRONOS_BIND_PORT"]) == manifest["upstream"]["port"],
             "target deployment identity mismatch")
@@ -480,6 +509,16 @@ def target_admission(manifest: dict[str, Any], host: dict[str, Any], runner: Run
     require(isinstance(bindings, list) and len(bindings) == 1
             and bindings[0] == {"HostIp": "127.0.0.1", "HostPort": str(manifest["upstream"]["port"])},
             "target listener is not bound exclusively to the approved loopback endpoint")
+    connection = http.client.HTTPConnection("127.0.0.1", manifest["upstream"]["port"], timeout=5)
+    try:
+        connection.request("GET", "/readyz", headers={"Host": manifest["upstream"]["hostHeader"]})
+        response = connection.getresponse()
+        response.read(4096)
+        require(response.status == 200, "target ChronosGraph readiness is not successful")
+    except (OSError, http.client.HTTPException):
+        raise EternalError("target ChronosGraph readiness is not observable") from None
+    finally:
+        connection.close()
     identity = canonical_digest({
         "service": manifest["service"]["id"],
         "environment": manifest["service"]["environment"],
@@ -490,7 +529,284 @@ def target_admission(manifest: dict[str, Any], host: dict[str, Any], runner: Run
         "containerId": container_id,
         "portBindings": bindings,
     })
-    return sha(raw + b"\x00" + record + b"\x00" + identity.encode())
+    return {
+        "admissionDigest": sha(raw + b"\x00" + record + b"\x00" + identity.encode()),
+        "artifactIdentity": manifest["upstream"]["artifact"],
+        "runtimeImageIdentity": inspected_image,
+        "runtimeContainerIdentity": container_id,
+        "bindAddress": "127.0.0.1",
+        "bindPort": manifest["upstream"]["port"],
+        "endpointPath": manifest["upstream"]["path"],
+    }
+
+
+def ssh_fingerprint(public_key: str) -> str:
+    encoded = key(public_key).split()[1]
+    decoded = base64.b64decode(encoded, validate=True)
+    return "SHA256:" + base64.b64encode(hashlib.sha256(decoded).digest()).decode().rstrip("=")
+
+
+def derive_operation_challenge(gateway_host_plan_id: str, nonce: str) -> str:
+    require(bool(SHA.fullmatch(gateway_host_plan_id)) and bool(CHALLENGE.fullmatch(nonce)),
+            "Gateway Host plan digest and 256-bit challenge nonce are required")
+    payload = f"eternal-target-binding-v1\x00{gateway_host_plan_id}\x00{nonce}".encode()
+    return sha(payload)
+
+
+def eternal_revision() -> str:
+    package = Path(__file__).resolve().parent
+    files = {
+        path.name: sha(path.read_bytes())
+        for path in sorted(package.glob("*.py"))
+        if path.is_file()
+    }
+    return "tree-sha256:" + canonical_digest(files)
+
+
+def _timestamp(value: dt.datetime) -> str:
+    return value.astimezone(dt.UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _parse_timestamp(value: Any, field: str) -> dt.datetime:
+    require(isinstance(value, str) and value.endswith("Z"), f"invalid Evidence {field}")
+    try:
+        parsed = dt.datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError:
+        raise EternalError(f"invalid Evidence {field}") from None
+    require(parsed.tzinfo == dt.UTC, f"invalid Evidence {field}")
+    return parsed
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError("duplicate JSON key")
+        result[name] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def load_target_evidence(raw: bytes) -> dict[str, Any]:
+    try:
+        evidence = json.loads(
+            raw,
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except ValueError:
+        raise EternalError("Target Evidence is invalid or noncanonical JSON") from None
+    require(isinstance(evidence, dict), "Target Evidence must be a JSON object")
+    canonical = json.dumps(evidence, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+    require(raw == canonical, "Target Evidence must use canonical JSON encoding")
+    return evidence
+
+
+def build_target_evidence(
+    config: dict[str, Any],
+    manifest: dict[str, Any],
+    target_plan: dict[str, Any],
+    challenge: str,
+    *,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Build a short-lived, unsigned Target observation for Owner-mediated transfer."""
+    validate(config, manifest)
+    require(bool(CHALLENGE.fullmatch(challenge)), "a 256-bit operation challenge is required")
+    require(target_plan.get("role") == "target" and target_plan.get("change") == "NOOP",
+            "Target Evidence requires a prepared Target Host plan")
+    observed = target_plan.get("observed")
+    runtime = observed.get("runtimeIdentity") if isinstance(observed, dict) else None
+    require(isinstance(runtime, dict), "Target runtime identity is unavailable")
+    require(runtime.get("bindAddress") == "127.0.0.1"
+            and runtime.get("bindPort") == manifest["upstream"]["port"]
+            and runtime.get("endpointPath") == manifest["upstream"]["path"],
+            "Target listener identity differs from the manifest")
+    current = now or dt.datetime.now(dt.UTC)
+    require(current.tzinfo is not None, "timezone-aware observation clock required")
+    evidence = {
+        "schemaVersion": 1,
+        "evidenceType": "target-runtime-identity",
+        "serviceId": manifest["service"]["id"],
+        "environment": manifest["service"]["environment"],
+        "logicalHostId": config["target"]["logicalHostId"],
+        "target": {
+            "hostname": config["target"]["hostname"],
+            "machineIdSha256": config["target"]["machineIdSha256"],
+            "address": config["target"]["address"],
+            "sshHostKeyFingerprint": ssh_fingerprint(config["ssh"]["targetHostKey"]),
+        },
+        "deployment": {
+            "manifestDigest": canonical_digest(manifest),
+            "eternalRevision": eternal_revision(),
+            "admissionDigest": observed["admissionDigest"],
+            "artifactIdentity": runtime["artifactIdentity"],
+            "runtimeImageIdentity": runtime["runtimeImageIdentity"],
+            "runtimeContainerIdentity": runtime["runtimeContainerIdentity"],
+            "bindAddress": runtime["bindAddress"],
+            "bindPort": runtime["bindPort"],
+            "endpointPath": runtime["endpointPath"],
+        },
+        "observation": {
+            "observedAt": _timestamp(current),
+            "expiresAt": _timestamp(current + EVIDENCE_LIFETIME),
+            "targetPlanId": target_plan["planId"],
+            "challenge": challenge,
+        },
+    }
+    return evidence
+
+
+def validate_target_evidence(
+    evidence: Any,
+    config: dict[str, Any],
+    manifest: dict[str, Any],
+    expected_digest: str,
+    challenge: str,
+    *,
+    now: dt.datetime | None = None,
+) -> str:
+    """Validate a Target Evidence object against Owner-supplied digest and challenge."""
+    validate(config, manifest)
+    require(bool(SHA.fullmatch(expected_digest)), "Owner-confirmed Evidence digest is required")
+    require(bool(CHALLENGE.fullmatch(challenge)), "operation challenge is required")
+    fields(evidence, {
+        "schemaVersion", "evidenceType", "serviceId", "environment", "logicalHostId",
+        "target", "deployment", "observation",
+    })
+    require(type(evidence["schemaVersion"]) is int and evidence["schemaVersion"] == 1
+            and evidence["evidenceType"] == "target-runtime-identity",
+            "unsupported Target Evidence schema")
+    require(evidence["serviceId"] == manifest["service"]["id"]
+            and evidence["environment"] == manifest["service"]["environment"]
+            and evidence["logicalHostId"] == config["target"]["logicalHostId"],
+            "Target Evidence service or logical Host identity differs")
+    target = evidence["target"]
+    fields(target, {"hostname", "machineIdSha256", "address", "sshHostKeyFingerprint"})
+    require(target == {
+        "hostname": config["target"]["hostname"],
+        "machineIdSha256": config["target"]["machineIdSha256"],
+        "address": config["target"]["address"],
+        "sshHostKeyFingerprint": ssh_fingerprint(config["ssh"]["targetHostKey"]),
+    }, "Target Evidence physical Host identity differs")
+    deployment = evidence["deployment"]
+    fields(deployment, {
+        "manifestDigest", "eternalRevision", "admissionDigest", "artifactIdentity",
+        "runtimeImageIdentity", "runtimeContainerIdentity", "bindAddress", "bindPort", "endpointPath",
+    })
+    require(deployment["manifestDigest"] == canonical_digest(manifest)
+            and isinstance(deployment["eternalRevision"], str)
+            and re.fullmatch(r"tree-sha256:[0-9a-f]{64}", deployment["eternalRevision"])
+            and bool(SHA.fullmatch(deployment["admissionDigest"]))
+            and deployment["artifactIdentity"] == manifest["upstream"]["artifact"]
+            and deployment["runtimeImageIdentity"] == pinned_image(manifest)
+            and isinstance(deployment["runtimeContainerIdentity"], str)
+            and bool(re.fullmatch(r"[0-9a-f]{12,64}", deployment["runtimeContainerIdentity"]))
+            and deployment["bindAddress"] == "127.0.0.1"
+            and deployment["bindPort"] == manifest["upstream"]["port"]
+            and deployment["endpointPath"] == manifest["upstream"]["path"],
+            "Target Evidence deployment or listener identity differs")
+    observation = evidence["observation"]
+    fields(observation, {"observedAt", "expiresAt", "targetPlanId", "challenge"})
+    observed_at = _parse_timestamp(observation["observedAt"], "observedAt")
+    expires_at = _parse_timestamp(observation["expiresAt"], "expiresAt")
+    current = now or dt.datetime.now(dt.UTC)
+    require(current.tzinfo is not None, "timezone-aware validation clock required")
+    require(observed_at <= current + EVIDENCE_CLOCK_SKEW,
+            "Target Evidence observedAt is in the future")
+    require(expires_at > current
+            and expires_at > observed_at
+            and expires_at - observed_at <= EVIDENCE_LIFETIME,
+            "Target Evidence is expired or has invalid freshness")
+    require(bool(SHA.fullmatch(observation["targetPlanId"]))
+            and observation["challenge"] == challenge,
+            "Target Evidence plan or challenge binding differs")
+    digest = canonical_digest(evidence)
+    require(digest == expected_digest, "Target Evidence digest differs from Owner-confirmed digest")
+    return digest
+
+
+def make_gateway_binding_plan(
+    config: dict[str, Any],
+    manifest: dict[str, Any],
+    gateway_plan: dict[str, Any],
+    evidence: Any,
+    owner_confirmed_digest: str,
+    challenge_nonce: str,
+    *,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    require(gateway_plan.get("role") == "gateway"
+            and gateway_plan.get("change") == "NOOP"
+            and isinstance(gateway_plan.get("planId"), str)
+            and bool(SHA.fullmatch(gateway_plan["planId"])),
+            "a prepared, current Gateway Host plan identity is required")
+    challenge = derive_operation_challenge(gateway_plan["planId"], challenge_nonce)
+    digest = validate_target_evidence(
+        evidence, config, manifest, owner_confirmed_digest, challenge, now=now,
+    )
+    target = evidence["target"]
+    deployment = evidence["deployment"]
+    observation = evidence["observation"]
+    binding = {
+        "serviceId": manifest["service"]["id"],
+        "environment": manifest["service"]["environment"],
+        "manifestDigest": canonical_digest(manifest),
+        "gateway": config["gateway"],
+        "gatewayHostPlanId": gateway_plan["planId"],
+        "targetLogicalHostId": config["target"]["logicalHostId"],
+        "target": target,
+        "runtimeArtifactIdentity": deployment["artifactIdentity"],
+        "runtimeImageIdentity": deployment["runtimeImageIdentity"],
+        "runtimeContainerIdentity": deployment["runtimeContainerIdentity"],
+        "forwarding": {
+            "address": "127.0.0.1",
+            "port": manifest["upstream"]["port"],
+            "endpointPath": manifest["upstream"]["path"],
+            "targetAddress": config["target"]["address"],
+            "localAddress": "127.0.0.1",
+            "localPort": manifest["forwarding"]["localPort"],
+        },
+        "targetPlanId": observation["targetPlanId"],
+        "ownerConfirmedEvidenceDigest": digest,
+        "challenge": challenge,
+        "evidenceExpiresAt": observation["expiresAt"],
+    }
+    plan = {
+        "binding": binding,
+        "bindingPlanId": canonical_digest(binding),
+        "forwardingActivation": "BLOCKED_NO_TRUSTED_ISOLATION_EXECUTION_BOUNDARY",
+        "persistentForwarding": "BLOCKED",
+        "unattendedForwarding": "BLOCKED",
+        "blockers": [
+            "Owner-mediated Evidence is a point-in-time observation, not continuous runtime attestation",
+            "no trusted isolated execution boundary is available to authorize temporary forwarding",
+        ],
+    }
+    return plan
+
+
+def verify_gateway_binding_plan(
+    config: dict[str, Any],
+    manifest: dict[str, Any],
+    gateway_plan: dict[str, Any],
+    evidence: Any,
+    owner_confirmed_digest: str,
+    challenge_nonce: str,
+    approved_binding_plan_id: str,
+    *,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    plan = make_gateway_binding_plan(
+        config, manifest, gateway_plan, evidence, owner_confirmed_digest, challenge_nonce, now=now,
+    )
+    require(bool(SHA.fullmatch(approved_binding_plan_id))
+            and plan["bindingPlanId"] == approved_binding_plan_id,
+            "approved Gateway binding plan changed")
+    return plan
 
 
 def as_operator(runner: Runner, config: dict[str, Any], *args: str) -> str:
@@ -712,10 +1028,10 @@ def make_plan(config: dict[str, Any], manifest: dict[str, Any], role: str, runne
         change = "CREATE"
     result = {"service": config["service"], "role": role, "identity": identity, "change": change,
               "observed": observed, "desired": desired, "originActivation": "BLOCKED",
-              "forwardingActivation": ("BLOCKED_TARGET_GATEWAY_IDENTITY_BINDING"
-                                       if role == "gateway" else "NOT_APPLICABLE"),
-              "blockers": (["target runtime identity cannot be securely attested to the gateway over the restricted SSH channel"]
-                           if role == "gateway" else []),
+               "forwardingActivation": ("BLOCKED_NO_TRUSTED_ISOLATION_EXECUTION_BOUNDARY"
+                                        if role == "gateway" else "NOT_APPLICABLE"),
+               "blockers": (["forwarding requires a trusted isolated execution boundary and fresh Owner-confirmed Target Evidence"]
+                            if role == "gateway" else []),
               "scope": ("target SSH setup" if role == "target"
                         else "gateway guard, dedicated IP and inactive forwarding/proxy configuration")}
     result["planId"] = canonical_digest(result)
@@ -843,6 +1159,57 @@ def execute(args: argparse.Namespace) -> int:
             require(isinstance(args.approved_plan, str) and bool(SHA.fullmatch(args.approved_plan)),
                     "explicit approved Host plan digest required")
             print(apply(config, manifest, args.role, args.approved_plan, runner))
+        elif args.host_operation == "challenge":
+            require(args.role == "gateway", "binding challenges are generated against the Gateway Host plan")
+            nonce = args.challenge
+            require(isinstance(nonce, str) and bool(CHALLENGE.fullmatch(nonce)),
+                    "a 256-bit operation challenge nonce is required")
+            gateway_plan = make_plan(config, manifest, "gateway", runner)
+            require(gateway_plan["change"] == "NOOP",
+                    "Gateway must be prepared before generating a binding challenge")
+            print(json.dumps({
+                "gatewayHostPlanId": gateway_plan["planId"],
+                "challenge": derive_operation_challenge(gateway_plan["planId"], nonce),
+            }, sort_keys=True))
+        elif args.host_operation == "evidence":
+            require(args.role == "target", "Target Evidence can only be generated on the Target Host")
+            challenge = args.challenge
+            require(isinstance(challenge, str) and bool(CHALLENGE.fullmatch(challenge)),
+                    "a 256-bit operation challenge is required")
+            target_plan = make_plan(config, manifest, "target", runner)
+            evidence = build_target_evidence(config, manifest, target_plan, challenge)
+            path = BASE / config["service"] / f"target-evidence-{challenge}.json"
+            write_new(path, json.dumps(evidence, sort_keys=True, separators=(",", ":")), 0o600)
+            print(json.dumps({
+                "evidencePath": str(path),
+                "evidenceDigest": canonical_digest(evidence),
+                "expiresAt": evidence["observation"]["expiresAt"],
+            }, sort_keys=True))
+        elif args.host_operation == "binding-plan":
+            require(args.role == "gateway", "Gateway binding plans can only be made on the Gateway Host")
+            challenge_nonce = args.challenge
+            evidence_digest = args.owner_confirmed_evidence_digest
+            require(isinstance(challenge_nonce, str) and bool(CHALLENGE.fullmatch(challenge_nonce)),
+                    "256-bit operation challenge nonce is required")
+            require(isinstance(evidence_digest, str) and bool(SHA.fullmatch(evidence_digest)),
+                    "Owner-confirmed Evidence digest is required")
+            gateway_plan = make_plan(config, manifest, "gateway", runner)
+            challenge = derive_operation_challenge(gateway_plan["planId"], challenge_nonce)
+            path = BASE / config["service"] / f"target-evidence-{challenge}.json"
+            raw_evidence = read_system(path, private=True)
+            require(raw_evidence is not None and len(raw_evidence) <= 64 * 1024,
+                    "protected Target Evidence file is unavailable or oversized")
+            evidence = load_target_evidence(raw_evidence)
+            if args.approved_binding_plan is not None:
+                plan = verify_gateway_binding_plan(
+                    config, manifest, gateway_plan, evidence, evidence_digest, challenge_nonce,
+                    args.approved_binding_plan,
+                )
+            else:
+                plan = make_gateway_binding_plan(
+                    config, manifest, gateway_plan, evidence, evidence_digest, challenge_nonce,
+                )
+            print(json.dumps(plan, indent=2, sort_keys=True))
         else:
             print(json.dumps(make_plan(config, manifest, args.role, runner), indent=2, sort_keys=True))
     except (OSError, ValueError, KeyError):

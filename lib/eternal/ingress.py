@@ -78,13 +78,15 @@ def validate_manifest(doc: Any, expected_service: str | None = None) -> None:
 
 
 def _validate_service(value: Any, expected_service: str | None) -> None:
-    service = _object(value, "service", {"id", "environment", "host"})
+    service = _object(value, "service", {"id", "environment", "hostId"})
     if not isinstance(service["id"], str) or not SERVICE_ID.fullmatch(service["id"]) or service["id"] != expected_service:
         raise IngressError("service ID does not match the requested service")
     if not isinstance(service["environment"], str) or not SERVICE_ID.fullmatch(service["environment"]):
         raise IngressError("invalid service environment")
-    if not isinstance(service["host"], str) or not service["host"].strip():
-        raise IngressError("service host identity is required")
+    host_id = service["hostId"]
+    if (not isinstance(host_id, str) or not SERVICE_ID.fullmatch(host_id)
+            or re.fullmatch(r"[0-9a-f]{40}", host_id)):
+        raise IngressError("service logical hostId is required; physical Host identities are not manifest values")
 
 
 def _validate_upstream(value: Any) -> None:

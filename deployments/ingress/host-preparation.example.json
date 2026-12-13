@@ -2,12 +2,14 @@
   "schemaVersion": 1,
   "service": "chronos-graph",
   "gateway": {
+    "logicalHostId": "home-gateway",
     "hostname": "ThinkCentreTiny",
     "machineIdSha256": "OWNER_REQUIRED",
     "address": "192.168.1.103",
     "operator": "y_ohi"
   },
   "target": {
+    "logicalHostId": "ai-agent-pc",
     "hostname": "coreultra7-270k",
     "machineIdSha256": "OWNER_REQUIRED",
     "address": "192.168.1.102",

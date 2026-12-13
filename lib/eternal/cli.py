@@ -60,11 +60,17 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--approve-identity", required=True, help="fixture identity approval digest")
         command.set_defaults(func=cmd_ingress)
     host = ingress_ops.add_parser("host", help="prepare local Host resources (no Origin activation)")
-    host.add_argument("host_operation", choices=("plan", "apply", "status"))
+    host.add_argument(
+        "host_operation",
+        choices=("plan", "apply", "status", "challenge", "evidence", "binding-plan"),
+    )
     host.add_argument("--service", required=True, choices=("chronos-graph", "nexus"))
     host.add_argument("--role", required=True, choices=("gateway", "target"))
     host.add_argument("--host-config", type=Path, required=True)
     host.add_argument("--approved-plan")
+    host.add_argument("--challenge")
+    host.add_argument("--owner-confirmed-evidence-digest")
+    host.add_argument("--approved-binding-plan")
     host.set_defaults(func=cmd_ingress_host)
 
     credential = ingress_ops.add_parser("credential-check", help="validate credential generator stdout without displaying its token")
@@ -173,17 +179,23 @@ def _ingress_doctor() -> int:
         "fixtureLifecycle": ["apply", "adopt", "idempotency"],
         "hostPreparation": "IMPLEMENTED_UNVERIFIED",
         "targetRuntimeIdentity": "IMPLEMENTED_UNVERIFIED",
+        "hostIdentityBinding": "IMPLEMENTED_UNVERIFIED",
+        "targetEvidence": "IMPLEMENTED_UNVERIFIED",
+        "gatewayEvidenceBinding": "IMPLEMENTED_UNVERIFIED",
         "gatewayGuardAndDedicatedIp": "IMPLEMENTED_UNVERIFIED",
-        "forwardingActivation": "BLOCKED_TARGET_GATEWAY_IDENTITY_BINDING",
+        "isolatedForwarding": "BLOCKED_NO_TRUSTED_ISOLATION_EXECUTION_BOUNDARY",
+        "persistentForwarding": "BLOCKED",
+        "unattendedForwarding": "BLOCKED",
+        "forwardingActivation": "BLOCKED_NO_TRUSTED_ISOLATION_EXECUTION_BOUNDARY",
         "originActivation": "BLOCKED",
         "cloudflareDiscovery": "READ_ONLY",
         "cloudflareMutation": "BLOCKED",
         "liveAdopt": "BLOCKED",
         "liveDisable": "BLOCKED",
         "liveRollback": "BLOCKED",
+        "nexusCloudflareTunnel": "BLOCKED_BY_UPSTREAM_CONTRACT",
         "tlsIssuance": "BLOCKED",
         "credentialRotation": "BLOCKED",
-        "nexusCloudflareTunnel": "BLOCKED_BY_UPSTREAM_CONTRACT",
     }, indent=2))
     return 0
 

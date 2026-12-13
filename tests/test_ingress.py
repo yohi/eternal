@@ -411,7 +411,11 @@ class CredentialContractTests(unittest.TestCase):
             self.assertEqual(main(["ingress", "doctor"]), 0)
         capabilities = json.loads(output.getvalue())
         self.assertEqual(capabilities["hostPreparation"], "IMPLEMENTED_UNVERIFIED")
-        self.assertEqual(capabilities["forwardingActivation"], "BLOCKED_TARGET_GATEWAY_IDENTITY_BINDING")
+        self.assertEqual(capabilities["gatewayEvidenceBinding"], "IMPLEMENTED_UNVERIFIED")
+        self.assertEqual(
+            capabilities["forwardingActivation"],
+            "BLOCKED_NO_TRUSTED_ISOLATION_EXECUTION_BOUNDARY",
+        )
         self.assertEqual(capabilities["originActivation"], "BLOCKED")
         self.assertEqual(capabilities["cloudflareDiscovery"], "READ_ONLY")
         self.assertEqual(capabilities["nexusCloudflareTunnel"], "BLOCKED_BY_UPSTREAM_CONTRACT")

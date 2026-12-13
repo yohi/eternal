@@ -7,9 +7,11 @@ closed.
 
 On each Host install the same trusted Eternal revision in a root-owned
 non-user-writable installation. Copy the host-preparation example to a
-root-owned mode 0600 JSON file. Replace the placeholder host identities with
-the SHA-256 of the 32-character machine-id (no trailing newline), actual
-hostnames, and the bare Ed25519 public keys (algorithm and base64 only).
+root-owned mode 0600 JSON file. Set stable logical IDs (`home-gateway` and
+`ai-agent-pc`) separately from physical identities. The Manifest `service.hostId`
+must match the Target `logicalHostId`; physical machine-id SHA-256, actual
+hostnames, addresses, and bare Ed25519 public keys stay in this Host-local
+file. Never copy a Git commit SHA into a physical Host identity field.
 The forwarding private key stays on the gateway. Generate it separately
 as the gateway operator if necessary; do not regenerate an existing key.
 The target host public key must be obtained independently and verified.
@@ -35,20 +37,30 @@ fragment, Caddyfile and Compose JSON; it checks the unit and nft syntax.
 It validates the existing certificate and pinned Rootless Docker image,
 including a temporary networkless Caddy validation container. It installs
 and starts a dedicated guard unit (nftables first, then lo/32), verifies
-the full dedicated table and IP, enables the guard, then starts and
-enables the guard, but leaves the restricted SSH forward inactive. Target
-admission requires a matching manifest/deployment/approval environment and
-checks the selected artifact, running container image and exact loopback port
-mapping; those results are bound into the target Host plan identity. The
-restricted SSH channel cannot securely convey that evidence to the gateway,
-so forwarding activation remains blocked. A readiness response cannot replace
-the identity check. The guard is configured to start on boot, but boot recovery
-is not yet verified. It deliberately does **not** modify the real hosts
-file or start the Caddy Origin. It never issues certificates, contacts
-Cloudflare or pulls images.
+the full dedicated table and IP, then enables the guard. The restricted SSH
+forward remains inactive and disabled. Its generated unit has no install
+target and sets `Restart=no`. Target admission requires matching
+manifest/deployment/approval environments and checks the selected artifact,
+running container image, exact loopback port mapping and `/readyz` readiness;
+these results are bound into the Target Host Plan identity. Owner-mediated
+Target Evidence can be bound to a read-only Gateway Plan, but no trusted
+isolated execution boundary or forwarding Apply path integrating revalidation exists, so
+forwarding activation remains blocked. Readiness cannot replace
+artifact/listener identity checks. The guard is configured to start on boot,
+but boot recovery is not yet verified. The operation deliberately does **not**
+modify the real hosts file or start the Caddy Origin. It never issues
+certificates, contacts Cloudflare or pulls images.
 Target apply also requires the existing root-only ChronosGraph ingress
 admission (matching environment, synthetic scope, approved image and
 cloudflare-home-gw exposure).
+
+After the target is prepared and only with separate Owner authorization, the
+[Owner-mediated Evidence runbook](remote-ingress.md#owner-mediated-target-evidence-offlineread-only-binding)
+describes the read-only challenge, Evidence export and Gateway Binding Plan.
+The Evidence is unsigned, Host-specific and expires within 15 minutes. Its
+digest does not prove its sender; the Owner must inspect it and transfer the
+exact file over a trusted channel. Evidence is point-in-time and does not
+authorize Apply.
 
 Only fresh resources are supported; a conflict is an error, not an
 implicit adoption. A successful receipt binds both Host definitions,
@@ -62,8 +74,8 @@ retains the protective nftables table if the operation is uncertain. Do not remo
 that table while an Origin could be listening. No automatic account
 deletion or full rollback is provided.
 
-Remaining work: secure target-to-gateway identity binding before forwarding
-activation, persistent hosts handling, Caddy start with continuous
+Remaining work: a trusted isolated execution boundary and Apply-time fresh
+Evidence revalidation before any temporary forwarding, persistent hosts handling, Caddy start with continuous
 guard-loss protection, stronger cross-resource collision checks,
 adopt, disable, rollback and isolated integration tests. The
 existing broad ingress apply continues to reject live mutations.

@@ -7,7 +7,7 @@ This guide covers the operator workflow shared by every Eternal deployment. Serv
 
 ## Tooling
 
-`bin/eternalctl` is a stdlib-only Python 3.12+ CLI. It reads a host-local configuration file, evaluates the admission record against the canonical [cost policy](../policies/cost-policy.yaml), runs fail-closed preflight checks and then drives Docker Compose (ChronosGraph) or systemd (Nexus). Remote MCP ingress includes strict manifest validation, read-only plans and Cloudflare discovery, fixture-only lifecycle testing, plus create-only Host preparation code. Host preparation has not been applied or verified on a real Host; gateway forwarding activation is blocked pending a secure target-to-gateway identity binding. Cloudflare mutation and Origin activation remain blocked; see the [ingress runbook](operations/remote-ingress.md).
+`bin/eternalctl` is a stdlib-only Python 3.12+ CLI. It reads a host-local configuration file, evaluates the admission record against the canonical [cost policy](../policies/cost-policy.yaml), runs fail-closed preflight checks and then drives Docker Compose (ChronosGraph) or systemd (Nexus). Remote MCP ingress includes strict manifest validation, read-only plans and Cloudflare discovery, fixture-only lifecycle testing, create-only Host preparation, logical/physical Host identity mapping and Owner-mediated Target Evidence binding. Host preparation and evidence are unverified on real Hosts. A read-only Evidence revalidation primitive exists, but forwarding activation remains blocked because no trusted isolated execution boundary or forwarding Apply path integrates it. Cloudflare mutation and Origin activation remain blocked; see the [ingress runbook](operations/remote-ingress.md).
 
 ```bash
 bin/eternalctl policy-check

@@ -3,7 +3,7 @@
   "service": {
     "id": "chronos-graph",
     "environment": "eternal-synthetic",
-    "host": "8766fd0505d1a34a0f3fb63a4a2055243a3d9a85"
+    "hostId": "ai-agent-pc"
   },
   "upstream": {
     "product": "chronos-graph",
