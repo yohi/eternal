@@ -20,6 +20,7 @@ from eternal.ingress_host import (
     derive_operation_challenge, observe, render, route_collision, safe_path, validate,
     validate_target_evidence, verify_gateway_binding_plan,
     target_admission, verify_restrictions,
+    systemd_active_state,
 )
 
 
@@ -227,6 +228,20 @@ class HostPreparationTests(unittest.TestCase):
         rule = 'ip daddr 10.254.253.1 counter drop'
         self.assertEqual(normalize_rules(rule), normalize_rules("  ip daddr 10.254.253.1 counter packets 12 bytes 50 drop"))
         self.assertNotEqual(normalize_rules(rule), normalize_rules(rule.replace("drop", "accept")))
+
+    def test_nft_conntrack_numeric_output_is_normalized_without_masking_state_drift(self) -> None:
+        named = "ct state established ct direction reply"
+        numeric = "ct state 0x2 ct direction 1"
+        self.assertEqual(normalize_rules(named), normalize_rules(numeric))
+        self.assertNotEqual(normalize_rules(named), normalize_rules("ct state 0x4 ct direction 1"))
+
+    def test_systemd_inactive_state_is_read_without_treating_it_as_command_failure(self) -> None:
+        runner = FakeRunner()
+        runner.on(
+            ("/usr/bin/systemctl", "show", "-p", "ActiveState", "--value", "example.service"),
+            Result(0, "inactive\n"),
+        )
+        self.assertEqual(systemd_active_state(runner, "example.service"), "inactive")
 
     def test_route_collision(self) -> None:
         command = ("/usr/sbin/ip", "-j", "-4", "route")

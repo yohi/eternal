@@ -874,6 +874,8 @@ def normalize_rules(value: str) -> list[str]:
     for line in value.splitlines():
         line = re.sub(r"counter packets \d+ bytes \d+", "counter", line)
         line = re.sub(r"priority (?:mangle|-150);", "priority -150;", line)
+        line = re.sub(r"\bct state 0x2\b", "ct state established", line)
+        line = re.sub(r"\bct direction 1\b", "ct direction reply", line)
         line = " ".join(line.split())
         if line:
             result.append(line)
@@ -972,6 +974,10 @@ def effective(config: dict[str, Any], manifest: dict[str, Any], runner: Runner,
                f"laddr={config['target']['address']},lport=22")
 
 
+def systemd_active_state(runner: Runner, unit: str) -> str:
+    return run(runner, SYSTEMCTL_BIN, "show", "-p", "ActiveState", "--value", unit).strip()
+
+
 def verify_restrictions(config: dict[str, Any], manifest: dict[str, Any], runner: Runner) -> None:
     values = {}
     for line in effective(config, manifest, runner).splitlines():
@@ -1017,7 +1023,7 @@ def make_plan(config: dict[str, Any], manifest: dict[str, Any], role: str, runne
                     "managed guard unit is not active and enabled")
             require(not observed["forwardListening"],
                     "forwarding is active while target/gateway identity binding is blocked")
-            require(run(runner, SYSTEMCTL_BIN, "is-active", unit_name(config)).strip() != "active"
+            require(systemd_active_state(runner, unit_name(config)) != "active"
                     and run(runner, SYSTEMCTL_BIN, "is-enabled", unit_name(config)).strip() != "enabled",
                     "forwarding unit is active while target/gateway identity binding is blocked")
         change = "NOOP"
