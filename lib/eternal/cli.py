@@ -58,6 +58,14 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--discovery-file", type=Path, required=True)
             command.add_argument("--approve-identity", required=True, help="fixture identity approval digest")
         command.set_defaults(func=cmd_ingress)
+    host = ingress_ops.add_parser("host", help="prepare local Host resources (no Origin activation)")
+    host.add_argument("host_operation", choices=("plan", "apply", "status"))
+    host.add_argument("--service", required=True, choices=("chronos-graph", "nexus"))
+    host.add_argument("--role", required=True, choices=("gateway", "target"))
+    host.add_argument("--host-config", type=Path, required=True)
+    host.add_argument("--approved-plan")
+    host.set_defaults(func=cmd_ingress_host)
+
     credential = ingress_ops.add_parser("credential-check", help="validate credential generator stdout without displaying its token")
     credential.add_argument("--product", choices=("chronos-graph", "nexus"), required=True)
     credential.set_defaults(func=cmd_ingress)
@@ -136,6 +144,12 @@ def cmd_policy_check(args: argparse.Namespace) -> int:  # noqa: ARG001
     policy = load_policy()
     print(json.dumps({"policy": "valid", "fixedMonthlyBudgetUsd": policy["fixed_monthly_budget_usd"]}))
     return 0
+
+
+def cmd_ingress_host(args: argparse.Namespace) -> int:
+    from .ingress_host import execute
+
+    return execute(args)
 
 
 def cmd_ingress(args: argparse.Namespace) -> int:

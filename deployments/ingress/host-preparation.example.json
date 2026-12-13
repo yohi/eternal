@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "service": "chronos-graph",
+  "gateway": {
+    "hostname": "ThinkCentreTiny",
+    "machineIdSha256": "OWNER_REQUIRED",
+    "address": "192.168.1.103",
+    "operator": "y_ohi"
+  },
+  "target": {
+    "hostname": "coreultra7-270k",
+    "machineIdSha256": "OWNER_REQUIRED",
+    "address": "192.168.1.102",
+    "operator": "y_ohi"
+  },
+  "ssh": {
+    "publicKey": "OWNER_REQUIRED",
+    "targetHostKey": "OWNER_REQUIRED",
+    "identityFile": "/home/y_ohi/.ssh/eternal-chronos-forward"
+  },
+  "tls": {
+    "mode": "existing",
+    "fullchain": "/home/y_ohi/.local/share/eternal/chronos-origin/tls/fullchain.pem",
+    "privateKey": "/home/y_ohi/.local/share/eternal/chronos-origin/tls/privkey.pem"
+  },
+  "gatewayAdmission": {
+    "schemaVersion": 1,
+    "service": "chronos-graph",
+    "environment": "eternal-synthetic",
+    "host": "ThinkCentreTiny",
+    "ownerDecision": {
+      "approved": false,
+      "approvedBy": "",
+      "approvedAt": "",
+      "actions": []
+    },
+    "dataScope": "synthetic",
+    "artifact": {
+      "approvedImageIds": []
+    },
+    "exposure": {
+      "mode": "cloudflare-home-gw",
+      "approved": false,
+      "funnel": false,
+      "public": false
+    },
+    "dependencies": [
+      {
+        "id": "host_compute",
+        "provider": "compute.self_hosted",
+        "billing": "unknown",
+        "monthlyUsd": 0,
+        "variableCharges": false,
+        "evidence": ""
+      },
+      {
+        "id": "private_ingress",
+        "billing": "unknown",
+        "monthlyUsd": 0,
+        "variableCharges": false,
+        "evidence": ""
+      }
+    ]
+  }
+}
