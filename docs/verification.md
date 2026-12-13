@@ -1,14 +1,16 @@
 # Verification Record
 
-Offline evidence for the Eternal deployment definitions. Result values: `OBSERVED` (execution and success are supported by the cited evidence), `OBSERVED_FAIL` (an observed execution failed), `NOT_RUN` (not executed, with reason), `NOT_VERIFIED` (execution, result or tested identity cannot be established), and `BLOCKED` (a required authorization or prerequisite is missing). Fixture and static results are not live evidence; see [SPEC §3.5](../SPEC.md#35-verification-and-rollout).
+Offline evidence for the Eternal deployment definitions. Historical records use `OBSERVED` (execution and success are supported by the cited evidence), `OBSERVED_FAIL` (an observed execution failed), `NOT_RUN` (not executed, with reason), `NOT_VERIFIED` (execution, result or tested identity cannot be established), and `BLOCKED` (a required authorization or prerequisite is missing). New records use `OBSERVED_PASS`, `OBSERVED_FAIL`, `NOT_RUN`, `NOT_VERIFIED`, `BLOCKED` and `NOT_APPLICABLE`. Fixture and static results are not live evidence; see [SPEC §3.5](../SPEC.md#35-verification-and-rollout).
 
-## Remote MCP provisioning feature branch
+## Historical Remote MCP provisioning checkpoint (before Host preparation)
 
-The following checks were executed against the working tree on branch
+The following retained checks were executed against a working tree on branch
 `feat/remote-mcp-provisioning`, based on commit
-`5574d875c0425b8caa8d80b8d09009b12b1d2056` with uncommitted changes. They
-verify offline code and fixtures only. They do not establish live Host,
-Cloudflare, TLS, credential or product deployment behavior.
+`5574d875c0425b8caa8d80b8d09009b12b1d2056` with uncommitted changes. The exact
+tested tree identity was not recorded. This historical checkpoint predates the
+Host preparation implementation and does not describe PR #14's later heads or
+the current correction. It verifies offline code and fixtures only, not live
+Host, Cloudflare, TLS, credential or product deployment behavior.
 
 ```yaml
 make_test:
@@ -28,12 +30,59 @@ nexus_deployment: NOT_RUN
 ```
 
 The Cloudflare discovery tests use a fake API requester; no live Cloudflare API
-call was made. Remote ingress implementation coverage is intentionally
-partial: Host provisioning, Cloudflare mutation, TLS issuance/renewal, secure
-rollback/disable backend, runtime billing admission, and effective
-Gateway/Access policy verification remain unimplemented. The CLI reports those
-operations as BLOCKED rather than treating discovery or fixture success as
-production acceptance.
+call was made. At this historical checkpoint, Host provisioning was not yet
+implemented. The later status is recorded separately below. Cloudflare
+mutation, TLS issuance/renewal, secure rollback/disable backend, runtime
+billing admission, and effective Gateway/Access policy verification remain
+unimplemented.
+
+## Limited Host provisioning safety correction
+
+The checks below apply to implementation commit
+`ef04b60c11c2e53ce13caf36e23ffc83fb1aafae`, not to the earlier 328-test
+checkpoint. The code, tests and capability/runbook updates were committed
+there; this verification record is a subsequent documentation-only change.
+The starting PR head was
+`144d5994b25b20f9795d4c3ba1edffbb4aca0b3d`.
+
+```yaml
+tested_commit: ef04b60c11c2e53ce13caf36e23ffc83fb1aafae
+targeted_regression_tests:
+  result: OBSERVED_PASS
+  command: "cd tests && PYTHONPATH=../lib python3 -m unittest test_ingress test_ingress_host -v"
+  report: "39 tests passed"
+make_test:
+  result: OBSERVED_PASS
+  command: "make test"
+  report: "359 passed, 4 skipped"
+make_lint:
+  result: OBSERVED_PASS
+  command: "make lint"
+  report: "ruff and markdownlint-cli2 passed"
+make_test_root:
+  result: OBSERVED_PASS
+  command: "make test-root"
+  report: "4 root-mode tests passed in the pre-cached, network-less container"
+git_diff_check:
+  result: OBSERVED_PASS
+  command: "git diff --check"
+  report: "exit 0"
+live_host_apply: NOT_RUN
+live_cloudflare_api: NOT_RUN
+origin_activation: NOT_RUN
+credential_or_certificate_issuance: NOT_RUN
+nexus_deployment: NOT_RUN
+```
+
+Target tests use fake runners, mocks and temporary fixtures. They confirm
+fail-closed Target environment, admission, running image and loopback port
+checks, as well as gateway-forwarding inhibition. They do not establish
+real-Host identity, service readiness, Gateway policy effectiveness or
+cross-Host evidence binding. The candidate manifest's existing `service.host`
+value still needs reconciliation with the target's machine identity before a
+real Target plan can pass. No Cloudflare API request or live Host operation
+was performed. `policies/cost-policy.yaml` and the Nexus Cloudflare Tunnel
+contract gate were not changed.
 
 ## Execution identity and retained report
 
