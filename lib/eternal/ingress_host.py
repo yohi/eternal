@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import binascii
 import grp
 import hashlib
 import http.client
@@ -80,7 +79,7 @@ def key(value: Any) -> str:
     require(len(parts) == 2 and parts[0] == "ssh-ed25519", "bare Ed25519 public key required")
     try:
         data = base64.b64decode(parts[1], validate=True)
-    except (ValueError, binascii.Error):
+    except ValueError:
         raise EternalError("invalid public key") from None
     prefix = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
     require(data.startswith(prefix) and len(data) == len(prefix) + 32, "invalid Ed25519 key structure")
