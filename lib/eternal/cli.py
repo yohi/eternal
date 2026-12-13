@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -40,6 +41,10 @@ def build_parser() -> argparse.ArgumentParser:
     ingress_ops = ingress.add_subparsers(dest="ingress_command", required=True)
     doctor = ingress_ops.add_parser("doctor", help="report supported and blocked ingress capabilities")
     doctor.set_defaults(func=cmd_ingress)
+    discover = ingress_ops.add_parser("discover", help="read sanitized Cloudflare inventory (never mutates)")
+    for option in ("account-id", "tunnel-id", "portal-id", "server-id"):
+        discover.add_argument(f"--{option}", required=True)
+    discover.set_defaults(func=cmd_ingress)
     for name in ("plan", "apply", "verify", "status", "adopt", "renew", "disable", "rollback"):
         command = ingress_ops.add_parser(name)
         command.add_argument("--service", required=True, choices=("chronos-graph", "nexus"))
@@ -142,12 +147,24 @@ def cmd_ingress(args: argparse.Namespace) -> int:
             "manifest": "supported",
             "plan": "read-only",
             "fixtureLifecycle": ["apply", "adopt", "idempotency"],
+            "cloudflareDiscovery": "read-only",
             "liveHost": "BLOCKED",
             "cloudflareMutation": "BLOCKED",
             "tlsIssueOrRenew": "BLOCKED",
             "credentialRotation": "BLOCKED",
             "nexusCloudflareTunnel": "BLOCKED_BY_UPSTREAM_CONTRACT",
         }, indent=2))
+        return 0
+    if operation == "discover":
+        from .cloudflare_ingress import CloudflareReadOnly
+
+        token = os.environ.get("ETERNAL_CLOUDFLARE_API_TOKEN")
+        if not token:
+            raise EternalError("ETERNAL_CLOUDFLARE_API_TOKEN is required for read-only Cloudflare discovery")
+        inventory = CloudflareReadOnly(args.account_id, token).inventory(
+            args.tunnel_id, args.portal_id, args.server_id
+        )
+        print(json.dumps(inventory, indent=2, sort_keys=True))
         return 0
     if operation == "credential-check":
         digest = remote_ingress.credential_hash(sys.stdin.read(), args.product)

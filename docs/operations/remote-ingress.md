@@ -11,6 +11,8 @@ Implemented:
 - strict JSON manifest validation for ChronosGraph v3.3.1 and Nexus v3.0.0;
 - read-only plan generation with a stable SHA-256 plan identity;
 - fixture-only apply, idempotency and non-destructive adopt checks;
+- sanitized, read-only Cloudflare discovery for hostname routes, Gateway rules,
+  MCP Portals and MCP Servers, with bounded pagination and secret redaction;
 - credential generator output parsing and SHA-256 verification without
   returning the bearer token;
 - explicit Nexus v3.0.0 Cloudflare Tunnel contract rejection.
@@ -55,6 +57,25 @@ side effects, cost status, blockers and rollback status. Cross-service resource
 collisions are `UNKNOWN`; this offline planner does not discover them. It does
 not contact Cloudflare or a Host. Nexus plan output is blocked by its upstream
 contract.
+
+Cloudflare discovery is an explicit read-only API operation. It requires
+operator-supplied stable IDs and a token in `ETERNAL_CLOUDFLARE_API_TOKEN`;
+fixture placeholder account/tunnel IDs are rejected. The token is never passed
+as an argument or printed. Required permissions are Cloudflare One Networks
+Read, Zero Trust Read, and MCP Portals Read. No Host data is discovered by this
+command.
+
+```bash
+bin/eternalctl ingress discover \
+  --account-id <32-hex-account-id> \
+  --tunnel-id <32-hex-tunnel-id> \
+  --portal-id <portal-id> \
+  --server-id <server-id>
+```
+
+The output is a sanitized inventory, not proof of effective Gateway/Access
+policy, cost eligibility, ownership or authorization. Discovery does not apply
+changes and does not authorize a later mutation.
 
 ## Isolated fixture lifecycle
 

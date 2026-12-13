@@ -4,17 +4,17 @@ Offline evidence for the Eternal deployment definitions. Result values: `OBSERVE
 
 ## Remote MCP provisioning feature branch
 
-The following checks were executed against the working tree based on
-`0ecb99ab3e000cf228be4948079c8d079817f8ce`, on branch
-`feat/remote-mcp-provisioning`. They verify offline code and fixtures only.
-They do not establish live Host, Cloudflare, TLS, credential or product
-deployment behavior.
+The following checks were executed against the working tree on branch
+`feat/remote-mcp-provisioning`, based on commit
+`5574d875c0425b8caa8d80b8d09009b12b1d2056` with uncommitted changes. They
+verify offline code and fixtures only. They do not establish live Host,
+Cloudflare, TLS, credential or product deployment behavior.
 
 ```yaml
 make_test:
   result: OBSERVED
-  report: "320 passed, 4 root-mode tests skipped by default (324 tests run)"
-  scope: "Working tree; includes Remote MCP manifest, plan, fixture apply/adopt, credential and existing regression tests"
+  report: "328 passed, 4 root-mode tests skipped (332 tests run)"
+  scope: "Working tree; includes Remote MCP manifest, plan, fixture apply/adopt, credential, read-only Cloudflare discovery and existing regression tests"
 make_lint:
   result: OBSERVED
   report: "ruff and markdownlint-cli2 passed"
@@ -27,11 +27,13 @@ chronosgraph_adopt: NOT_RUN
 nexus_deployment: NOT_RUN
 ```
 
-Remote ingress implementation coverage is intentionally partial: no live Host
-or Cloudflare adapter, TLS issuance/renewal, secure rollback/disable backend,
-runtime billing admission, or effective Gateway/Access policy verification is
-implemented. The CLI reports those operations as BLOCKED rather than treating
-fixture success as production acceptance.
+The Cloudflare discovery tests use a fake API requester; no live Cloudflare API
+call was made. Remote ingress implementation coverage is intentionally
+partial: Host provisioning, Cloudflare mutation, TLS issuance/renewal, secure
+rollback/disable backend, runtime billing admission, and effective
+Gateway/Access policy verification remain unimplemented. The CLI reports those
+operations as BLOCKED rather than treating discovery or fixture success as
+production acceptance.
 
 ## Execution identity and retained report
 
