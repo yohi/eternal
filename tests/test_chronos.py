@@ -269,6 +269,9 @@ class LifecycleTests(ChronosFixture):
         self.assertIn("--pull", argv)
         self.assertEqual(argv[argv.index("--pull") + 1], "never")
         self.assertEqual(env["CHRONOS_IMAGE"], "eternal/chronos-graph:aaaaaaaaaaaa")
+        self.assertEqual(env["DOCKER_HOST"], "unix:///var/run/docker.sock")
+        self.assertNotIn("DOCKER_CONTEXT", env)
+        self.assertNotIn("DOCKER_CONFIG", env)
         self.assertEqual(env["CHRONOS_REMOTE_ALLOWED_HOSTS"], "127.0.0.1:*,cg-host.example.ts.net:8443")
         self.assertEqual(dep.state.load()["current"], IMAGE_A)
 
@@ -448,6 +451,72 @@ class CredentialTests(ChronosFixture):
 
 class BackupRestoreTests(ChronosFixture):
     SCHEMA = ["0000_system.sql", "0001_initial.sql"]
+
+    def prepare_acceptance_inputs(self, dep: ChronosDeployment, target: Path, schema: list[str]) -> Path:
+        self.record_artifacts(dep, schema)
+        data = dep.state.load()
+        data["current"] = IMAGE_A
+        dep.state.save(data)
+        target.mkdir(mode=0o700)
+        self.make_db(target / "memories.db", schema)
+        backup = self.backups / "acceptance.db"
+        self.make_db(backup, schema)
+        manifest = dep._verify_backup_file(backup)
+        write_json(backup.with_suffix(".json"), manifest)
+        return backup
+
+    def test_restore_acceptance_preflight_reuses_artifact_schema_and_registry_checks(self) -> None:
+        dep = self.dep()
+        target = self.tmp / "acceptance-target"
+        backup = self.prepare_acceptance_inputs(dep, target, self.SCHEMA)
+
+        with dep._op_lock():
+            artifact = dep.restore_acceptance_preflight(target, IMAGE_A, backup)
+
+        self.assertEqual(artifact["schemaVersions"], self.SCHEMA)
+
+    def test_restore_acceptance_preflight_rejects_unrecorded_artifact(self) -> None:
+        dep = self.dep()
+        target = self.tmp / "unrecorded-target"
+        backup = self.prepare_acceptance_inputs(dep, target, self.SCHEMA)
+
+        with dep._op_lock(), self.assertRaisesRegex(EternalError, "recorded local build artifact"):
+            dep.restore_acceptance_preflight(target, IMAGE_B, backup)
+
+    def test_restore_acceptance_preflight_rejects_incompatible_schema(self) -> None:
+        dep = self.dep()
+        target = self.tmp / "incompatible-target"
+        backup = self.prepare_acceptance_inputs(dep, target, ["0000_system.sql", "0001_initial.sql", "0009_future.sql"])
+        self.record_artifacts(dep, self.SCHEMA)
+
+        with dep._op_lock(), self.assertRaisesRegex(EternalError, "schema is newer"):
+            dep.restore_acceptance_preflight(target, IMAGE_A, backup)
+
+    def test_restore_acceptance_preflight_rejects_invalid_credential_registry(self) -> None:
+        dep = self.dep()
+        target = self.tmp / "invalid-registry-target"
+        backup = self.prepare_acceptance_inputs(dep, target, self.SCHEMA)
+        self.registry.chmod(0o600)
+        self.registry.write_text("{invalid", encoding="utf-8")
+
+        with dep._op_lock(), self.assertRaisesRegex(PreflightError, "registry is unreadable or malformed"):
+            dep.restore_acceptance_preflight(target, IMAGE_A, backup)
+
+    def test_restore_acceptance_preflight_rejects_target_inside_live_data(self) -> None:
+        dep = self.dep()
+        self.record_artifacts(dep, self.SCHEMA)
+        target = self.data / "restore"
+        target.mkdir()
+
+        with dep._op_lock(), self.assertRaisesRegex(EternalError, "live data directory"):
+            dep.restore_acceptance_preflight(target, IMAGE_A)
+
+    def test_restore_acceptance_preflight_rejects_target_overlapping_credentials(self) -> None:
+        dep = self.dep()
+        self.record_artifacts(dep, self.SCHEMA)
+
+        with dep._op_lock(), self.assertRaisesRegex(EternalError, "credentials directory"):
+            dep.restore_acceptance_preflight(self.creds, IMAGE_A)
 
     def test_offline_backup_and_verify(self) -> None:
         self.make_db(self.data / "memories.db", self.SCHEMA)

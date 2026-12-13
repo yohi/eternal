@@ -3,7 +3,7 @@
 [tool.ruff]
 line-length = 140
 target-version = "py312"
-src = ["lib", "tests"]
+src = ["lib", "tests", "scripts"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "B", "UP", "S"]
@@ -17,3 +17,6 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 # Fixtures intentionally create insecure modes and dummy hashes to test refusals.
 "tests/*" = ["S103", "S106", "E501"]
+# Acceptance scripts hold loopback endpoints and Bearer flow constants only;
+# no secret value is ever embedded (tokens come from files or stdin).
+"scripts/acceptance/*" = ["S105"]
