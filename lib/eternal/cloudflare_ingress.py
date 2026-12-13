@@ -7,7 +7,7 @@ import math
 import re
 from collections.abc import Callable
 from typing import Any
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -91,7 +91,7 @@ class CloudflareReadOnly:
         except HTTPError as exc:
             exc.close()
             raise IngressError(f"Cloudflare API request failed (HTTP {exc.code})") from None
-        except (OSError, URLError, TimeoutError):
+        except OSError:
             raise IngressError("Cloudflare API request failed (network or TLS error)") from None
         if not isinstance(response, dict) or response.get("success") is not True:
             raise IngressError("Cloudflare API reported an unsuccessful request")

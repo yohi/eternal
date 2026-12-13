@@ -16,12 +16,12 @@
   "ssh": {
     "publicKey": "OWNER_REQUIRED",
     "targetHostKey": "OWNER_REQUIRED",
-    "identityFile": "/home/y_ohi/.ssh/eternal-chronos-forward"
+    "identityFile": "/home/operator/.ssh/eternal-chronos-forward"
   },
   "tls": {
     "mode": "existing",
-    "fullchain": "/home/y_ohi/.local/share/eternal/chronos-origin/tls/fullchain.pem",
-    "privateKey": "/home/y_ohi/.local/share/eternal/chronos-origin/tls/privkey.pem"
+    "fullchain": "/home/operator/.local/share/eternal/chronos-origin/tls/fullchain.pem",
+    "privateKey": "/home/operator/.local/share/eternal/chronos-origin/tls/privkey.pem"
   },
   "gatewayAdmission": {
     "schemaVersion": 1,

@@ -31,6 +31,21 @@ from .policy import AdmissionContext, evaluate_admission, load_policy
 
 BASE = Path("/etc/eternal/ingress-host")
 LOCK = BASE / ".lock"
+ETERNAL_CONFIG_DIR = Path("/etc/eternal")
+HOST_CONFIG_FILE = ETERNAL_CONFIG_DIR / "host.json"
+SYSTEMD_DIR = Path("/etc/systemd/system")
+SSHD_BIN = "/usr/sbin/sshd"
+IP_BIN = "/usr/sbin/ip"
+NFT_BIN = "/usr/sbin/nft"
+SYSTEMCTL_BIN = "/usr/bin/systemctl"
+OPENSSL_BIN = "/usr/bin/openssl"
+FORWARD_READY_PORT = 18765
+# Numeric network addresses preserve the exact RFC 1918 allowlist across Python versions.
+RFC1918_NETWORKS = (
+    ipaddress.IPv4Network((0x0A000000, 8)),
+    ipaddress.IPv4Network((0xAC100000, 12)),
+    ipaddress.IPv4Network((0xC0A80000, 16)),
+)
 IMAGE = "caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
 PATH_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C"}
 USER = re.compile(r"[a-z_][a-z0-9_-]{0,30}")
@@ -54,8 +69,7 @@ def ipv4(value: Any) -> str:
         address = ipaddress.IPv4Address(value)
     except ValueError:
         raise EternalError("invalid IPv4 address") from None
-    require(any(address in ipaddress.ip_network(net) for net in
-                ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")), "RFC1918 IPv4 required")
+    require(any(address in network for network in RFC1918_NETWORKS), "RFC1918 IPv4 required")
     return str(address)
 
 
@@ -77,7 +91,14 @@ def key(value: Any) -> str:
 def safe_path(value: Any) -> Path:
     require(isinstance(value, str) and bool(SAFE_PATH.fullmatch(value)), "unsafe absolute path")
     path = Path(value)
-    require(str(path) == value and ".." not in path.parts and path != Path("/"), "noncanonical path")
+    require(str(path) == value and not {".", ".."}.intersection(path.parts) and path != Path("/"),
+            "noncanonical path")
+    return path
+
+
+def require_eternal_config_path(path: Path) -> Path:
+    require(path.parent == ETERNAL_CONFIG_DIR and path.name.endswith(".json"),
+            "admission and Host configuration files must be directly under /etc/eternal")
     return path
 
 
@@ -105,6 +126,8 @@ def validate(config: Any, manifest: dict[str, Any]) -> None:
     require(origin not in {g["address"], t["address"]}, "Origin address conflicts with Host")
     require(manifest["origin"]["port"] >= 1024 and manifest["forwarding"]["localPort"] >= 1024,
             "unprivileged Origin and forwarding ports required")
+    require(manifest["forwarding"]["localPort"] == FORWARD_READY_PORT,
+            "forwarding port differs from the measured loopback readiness endpoint")
     require(manifest["upstream"]["host"] == "127.0.0.1" and manifest["upstream"]["path"] == "/mcp",
             "unsupported upstream endpoint")
     require(manifest["upstream"]["hostHeader"] == f"127.0.0.1:{manifest['upstream']['port']}",
@@ -191,10 +214,10 @@ def render(config: dict[str, Any], manifest: dict[str, Any], role: str) -> dict[
         "[Unit]\nDescription=Eternal dedicated MCP Origin guard\n"
         "After=local-fs.target\nBefore=network.target\n"
         "[Service]\nType=oneshot\nRemainAfterExit=yes\n"
-        f"ExecStartPre=/usr/sbin/nft -c -f {base}/firewall.nft\n"
-        f"ExecStart=/usr/sbin/nft -f {base}/firewall.nft\n"
-        f"ExecStart=/usr/sbin/ip address add {origin}/32 dev lo\n"
-        f"ExecStop=/usr/sbin/ip address del {origin}/32 dev lo\n"
+        f"ExecStartPre={NFT_BIN} -c -f {base}/firewall.nft\n"
+        f"ExecStart={NFT_BIN} -f {base}/firewall.nft\n"
+        f"ExecStart={IP_BIN} address add {origin}/32 dev lo\n"
+        f"ExecStop={IP_BIN} address del {origin}/32 dev lo\n"
         "# Keep the drop table after stop; never remove protection implicitly.\n"
         "[Install]\nWantedBy=multi-user.target\n"
     )
@@ -220,7 +243,12 @@ def render(config: dict[str, Any], manifest: dict[str, Any], role: str) -> dict[
             f"{config['tls']['fullchain']}:/etc/eternal/tls/fullchain.pem:ro",
             f"{config['tls']['privateKey']}:/etc/eternal/tls/privkey.pem:ro",
         ],
-        "tmpfs": ["/tmp", "/data", "/config"], "mem_limit": "256m", "cpus": 1,
+        "tmpfs": [
+            "/tmp:rw,noexec,nosuid,nodev,size=16m,mode=0700",
+            "/data:rw,noexec,nosuid,nodev,size=16m,mode=0700",
+            "/config:rw,noexec,nosuid,nodev,size=1m,mode=0700",
+        ],
+        "mem_limit": "256m", "cpus": 1,
         "pids_limit": 128, "logging": {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}},
     }}}
     return {
@@ -229,28 +257,60 @@ def render(config: dict[str, Any], manifest: dict[str, Any], role: str) -> dict[
         base / "hosts.entry": f"{origin} {hostname} # eternal-{sid}-origin\n",
         base / "Caddyfile": caddy,
         base / "compose.json": json.dumps(compose, indent=2) + "\n",
-        Path("/etc/systemd/system") / f"eternal-{sid}-forward.service": unit,
-        Path("/etc/systemd/system") / f"eternal-{sid}-guard.service": guard_unit,
+            SYSTEMD_DIR / f"eternal-{sid}-forward.service": unit,
+            SYSTEMD_DIR / f"eternal-{sid}-guard.service": guard_unit,
     }
 
 
+def open_trusted_directory(path: Path, *, create: bool = False) -> int | None:
+    """Open an absolute root-owned directory chain without following symlinks."""
+    require(path.is_absolute() and not {".", ".."}.intersection(path.parts), "unsafe system directory")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        root = os.fstat(fd)
+        require(stat.S_ISDIR(root.st_mode) and root.st_uid == 0, "unsafe filesystem root")
+        for component in path.parts[1:]:
+            try:
+                next_fd = os.open(component, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    os.close(fd)
+                    return None
+                os.mkdir(component, 0o755, dir_fd=fd)
+                next_fd = os.open(component, flags, dir_fd=fd)
+            try:
+                info = os.fstat(next_fd)
+                require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                        "unsafe system directory")
+            except BaseException:
+                os.close(next_fd)
+                raise
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def protected_dir(path: Path, *, create: bool = False) -> None:
-    """Only traverse root-owned non-writable directories; never follow symlinks."""
-    for item in reversed((path, *path.parents)):
-        if not item.exists() and not item.is_symlink():
-            if not create:
-                continue
-            item.mkdir(mode=0o755)
-        mode = item.lstat()
-        require(stat.S_ISDIR(mode.st_mode) and mode.st_uid == 0 and not mode.st_mode & 0o022,
-                "unsafe system directory")
+    fd = open_trusted_directory(path, create=create)
+    if fd is not None:
+        os.close(fd)
 
 
 def read_system(path: Path, *, private: bool = False) -> bytes | None:
-    protected_dir(path.parent)
-    if not path.exists() and not path.is_symlink():
+    require(path.is_absolute() and not {".", ".."}.intersection(path.parts), "unsafe system file path")
+    parent_fd = open_trusted_directory(path.parent)
+    if parent_fd is None:
         return None
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+    except FileNotFoundError:
+        os.close(parent_fd)
+        return None
+    os.close(parent_fd)
     with os.fdopen(fd, "rb") as stream:
         mode = os.fstat(stream.fileno())
         require(stat.S_ISREG(mode.st_mode) and mode.st_uid == 0 and mode.st_nlink == 1
@@ -259,8 +319,14 @@ def read_system(path: Path, *, private: bool = False) -> bytes | None:
 
 
 def write_new(path: Path, value: str, mode: int = 0o644) -> None:
-    protected_dir(path.parent, create=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    require(path.is_absolute() and not {".", ".."}.intersection(path.parts), "unsafe system file path")
+    parent_fd = open_trusted_directory(path.parent, create=True)
+    require(parent_fd is not None, "unsafe system file parent")
+    try:
+        fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     mode, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
         stream.write(value)
         stream.flush()
@@ -298,7 +364,7 @@ def observe(config: dict[str, Any], manifest: dict[str, Any], role: str,
     require(bool(re.fullmatch(r"[0-9a-f]{32}", machine)), "invalid machine identity")
     require(socket.gethostname() == host["hostname"] and sha(machine.encode()) == host["machineIdSha256"],
             "local Host identity mismatch")
-    addresses = json.loads(run(runner, "/usr/sbin/ip", "-j", "address", "show"))
+    addresses = json.loads(run(runner, IP_BIN, "-j", "address", "show"))
     require(any(info.get("local") == host["address"] for item in addresses
                 for info in item.get("addr_info", [])), "configured Host address not present")
     require(account(host["operator"]) and pwd.getpwnam(host["operator"]).pw_uid > 0, "non-root operator account required")
@@ -313,7 +379,7 @@ def observe(config: dict[str, Any], manifest: dict[str, Any], role: str,
         observed["admissionDigest"] = target_admission(manifest, host)
         observed["forwardUserExists"] = account(manifest["forwarding"]["user"])
         observed["forwardGroupExists"] = group_exists(manifest["forwarding"]["user"])
-        run(runner, "/usr/sbin/sshd", "-t")
+        run(runner, SSHD_BIN, "-t")
         observed["operatorEffective"] = sha(effective(config, manifest, runner, operator=True).encode())
     else:
         operator = pwd.getpwnam(host["operator"])
@@ -331,10 +397,10 @@ def observe(config: dict[str, Any], manifest: dict[str, Any], role: str,
         verify_docker(config, runner)
         unit = unit_name(config)
         guard = guard_name(config)
-        observed["guardFragment"] = run(runner, "/usr/bin/systemctl", "show", "-p", "FragmentPath", "--value", guard).strip()
+        observed["guardFragment"] = run(runner, SYSTEMCTL_BIN, "show", "-p", "FragmentPath", "--value", guard).strip()
         observed["tablePresent"] = table_exists(config, runner)
         observed["routeCollision"] = route_collision(manifest["origin"]["address"], runner)
-        observed["unitFragment"] = run(runner, "/usr/bin/systemctl", "show", "-p", "FragmentPath", "--value", unit).strip()
+        observed["unitFragment"] = run(runner, SYSTEMCTL_BIN, "show", "-p", "FragmentPath", "--value", unit).strip()
         observed["forwardListening"] = bool(run(
             runner, "/usr/bin/ss", "-H", "-ltn", "sport", "=", f":{manifest['forwarding']['localPort']}"
         ).strip())
@@ -375,7 +441,8 @@ def target_admission(manifest: dict[str, Any], host: dict[str, Any]) -> str:
     cfg = parse_env_file(path, CONFIG_SCHEMA)
     require(cfg["ETERNAL_SERVICE_ID"] == "chronos-graph" and cfg["ETERNAL_HOST_ID"] == host["hostname"]
             and int(cfg["CHRONOS_BIND_PORT"]) == manifest["upstream"]["port"], "target deployment identity mismatch")
-    record = read_system(safe_path(cfg["ETERNAL_ADMISSION_FILE"]), private=True)
+    admission_path = require_eternal_config_path(safe_path(cfg["ETERNAL_ADMISSION_FILE"]))
+    record = read_system(admission_path, private=True)
     require(record is not None, "target admission record required")
     context = AdmissionContext(service="chronos-graph", environment=cfg["ETERNAL_ENVIRONMENT_ID"],
                                host_id=host["hostname"], action="ingress", image_id=pinned_image(manifest))
@@ -400,13 +467,13 @@ def verify_tls(config: dict[str, Any], manifest: dict[str, Any], runner: Runner)
         info = safe_path(tls[name]).lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_uid == uid, "TLS input must be an operator-owned regular file")
         require(not info.st_mode & (0o077 if name == "privateKey" else 0o022), "unsafe TLS input mode")
-    as_operator(runner, config, "/usr/bin/openssl", "verify", "-purpose", "sslserver",
+        as_operator(runner, config, OPENSSL_BIN, "verify", "-purpose", "sslserver",
                 "-verify_hostname", manifest["origin"]["hostname"], "-untrusted", tls["fullchain"], tls["fullchain"])
-    public = as_operator(runner, config, "/usr/bin/openssl", "x509", "-in", tls["fullchain"], "-pubkey", "-noout")
-    private_public = as_operator(runner, config, "/usr/bin/openssl", "pkey", "-in", tls["privateKey"],
+    public = as_operator(runner, config, OPENSSL_BIN, "x509", "-in", tls["fullchain"], "-pubkey", "-noout")
+    private_public = as_operator(runner, config, OPENSSL_BIN, "pkey", "-in", tls["privateKey"],
                                  "-passin", "pass:", "-pubout")
     require(public.strip() == private_public.strip(), "TLS certificate and key mismatch")
-    return as_operator(runner, config, "/usr/bin/openssl", "x509", "-in", tls["fullchain"],
+    return as_operator(runner, config, OPENSSL_BIN, "x509", "-in", tls["fullchain"],
                        "-noout", "-fingerprint", "-sha256").strip()
 
 
@@ -423,14 +490,14 @@ def table_name(config: dict[str, Any]) -> str:
 
 
 def table_exists(config: dict[str, Any], runner: Runner) -> bool:
-    inventory = json.loads(run(runner, "/usr/sbin/nft", "-j", "list", "tables"))
+    inventory = json.loads(run(runner, NFT_BIN, "-j", "list", "tables"))
     require(isinstance(inventory, dict) and isinstance(inventory.get("nftables"), list), "invalid nft table inventory")
     return any(item.get("table", {}).get("family") == "inet"
                and item.get("table", {}).get("name") == table_name(config) for item in inventory["nftables"])
 
 
 def route_collision(address: str, runner: Runner) -> bool:
-    routes = json.loads(run(runner, "/usr/sbin/ip", "-j", "-4", "route", "show", "table", "all"))
+    routes = json.loads(run(runner, IP_BIN, "-j", "-4", "route", "show", "table", "all"))
     require(isinstance(routes, list), "invalid route inventory")
     for route in routes:
         destination = route.get("dst")
@@ -449,7 +516,7 @@ def route_collision(address: str, runner: Runner) -> bool:
 def normalize_rules(value: str) -> list[str]:
     result = []
     for line in value.splitlines():
-        line = re.sub(r"counter packets [0-9]+ bytes [0-9]+", "counter", line)
+        line = re.sub(r"counter packets \d+ bytes \d+", "counter", line)
         line = re.sub(r"priority (?:mangle|-150);", "priority -150;", line)
         line = " ".join(line.split())
         if line:
@@ -472,9 +539,9 @@ def verify_guard(config: dict[str, Any], manifest: dict[str, Any], runner: Runne
         "type filter hook output priority -150; policy accept;\n"
         f'ip daddr {address} oifname != "lo" counter drop\n}}\n}}\n'
     )
-    observed = run(runner, "/usr/sbin/nft", "-nn", "list", "table", "inet", table)
+    observed = run(runner, NFT_BIN, "-nn", "list", "table", "inet", table)
     require(normalize_rules(observed) == normalize_rules(expected), "dedicated Firewall readback differs")
-    addresses = json.loads(run(runner, "/usr/sbin/ip", "-j", "-4", "address", "show"))
+    addresses = json.loads(run(runner, IP_BIN, "-j", "-4", "address", "show"))
     bindings = [(item.get("ifname"), info.get("prefixlen")) for item in addresses
                 for info in item.get("addr_info", []) if info.get("local") == address]
     require(bindings == [("lo", 32)], "dedicated IP is not exclusively bound to lo/32")
@@ -508,7 +575,10 @@ def verify_docker(config: dict[str, Any], runner: Runner, *, check_config: bool 
         # Origin listener. The pinned image must already be cached.
         docker_operator(runner, config, "run", "--rm", "--network", "none", "--pull", "never",
                         "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-                        "--log-driver", "none", "--tmpfs", "/tmp", "--tmpfs", "/data", "--tmpfs", "/config",
+                         "--log-driver", "none",
+                         "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m,mode=0700",
+                         "--tmpfs", "/data:rw,noexec,nosuid,nodev,size=16m,mode=0700",
+                         "--tmpfs", "/config:rw,noexec,nosuid,nodev,size=1m,mode=0700",
                         "-v", f"{base}/Caddyfile:/etc/caddy/Caddyfile:ro",
                         "-v", f"{config['tls']['fullchain']}:/etc/eternal/tls/fullchain.pem:ro",
                         "-v", f"{config['tls']['privateKey']}:/etc/eternal/tls/privkey.pem:ro",
@@ -516,8 +586,8 @@ def verify_docker(config: dict[str, Any], runner: Runner, *, check_config: bool 
                         "--adapter", "caddyfile")
 
 
-def forward_ready(port: int) -> bool:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+def forward_ready() -> bool:
+    conn = http.client.HTTPConnection("127.0.0.1", FORWARD_READY_PORT, timeout=2)
     try:
         conn.request("GET", "/readyz", headers={"Host": "127.0.0.1"})
         response = conn.getresponse()
@@ -528,10 +598,10 @@ def forward_ready(port: int) -> bool:
         conn.close()
 
 
-def wait_forward(port: int) -> None:
+def wait_forward() -> None:
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
-        if forward_ready(port):
+        if forward_ready():
             return
         time.sleep(1)
     raise EternalError("forwarding readiness timed out")
@@ -541,13 +611,20 @@ def effective(config: dict[str, Any], manifest: dict[str, Any], runner: Runner,
               *, operator: bool = False) -> str:
     user = config["target"]["operator"] if operator else manifest["forwarding"]["user"]
     address = config["gateway"]["address"]
-    return run(runner, "/usr/sbin/sshd", "-T", "-C",
+    return run(runner, SSHD_BIN, "-T", "-C",
                f"user={user},host={config['gateway']['hostname']},addr={address},"
                f"laddr={config['target']['address']},lport=22")
 
 
 def verify_restrictions(config: dict[str, Any], manifest: dict[str, Any], runner: Runner) -> None:
-    values = dict(line.split(" ", 1) for line in effective(config, manifest, runner).splitlines() if " " in line)
+    values = {
+        key: value
+        for key, value in (
+            line.split(" ", 1)
+            for line in effective(config, manifest, runner).splitlines()
+            if " " in line
+        )
+    }
     expected = {
         "authenticationmethods": "publickey", "pubkeyauthentication": "yes",
         "passwordauthentication": "no", "kbdinteractiveauthentication": "no",
@@ -576,19 +653,19 @@ def make_plan(config: dict[str, Any], manifest: dict[str, Any], role: str, runne
             verify_restrictions(config, manifest, runner)
         if role == "gateway":
             require(not observed["hostsCollision"], "unmanaged hosts entry conflict")
-            require(observed["unitFragment"] == str(Path("/etc/systemd/system") / unit_name(config)),
+            require(observed["unitFragment"] == str(SYSTEMD_DIR / unit_name(config)),
                     "managed forwarding unit identity differs")
-            require(observed["guardFragment"] == str(Path("/etc/systemd/system") / guard_name(config)),
+            require(observed["guardFragment"] == str(SYSTEMD_DIR / guard_name(config)),
                     "managed guard unit identity differs")
             require(observed["tablePresent"], "managed dedicated table missing")
             verify_guard(config, manifest, runner)
-            require(run(runner, "/usr/bin/systemctl", "is-active", guard_name(config)).strip() == "active"
-                    and run(runner, "/usr/bin/systemctl", "is-enabled", guard_name(config)).strip() == "enabled",
+            require(run(runner, SYSTEMCTL_BIN, "is-active", guard_name(config)).strip() == "active"
+                    and run(runner, SYSTEMCTL_BIN, "is-enabled", guard_name(config)).strip() == "enabled",
                     "managed guard unit is not active and enabled")
-            require(observed["forwardListening"] and forward_ready(manifest["forwarding"]["localPort"]),
+            require(observed["forwardListening"] and forward_ready(),
                     "managed forwarding is not ready; no automatic restart")
-            require(run(runner, "/usr/bin/systemctl", "is-active", unit_name(config)).strip() == "active"
-                    and run(runner, "/usr/bin/systemctl", "is-enabled", unit_name(config)).strip() == "enabled",
+            require(run(runner, SYSTEMCTL_BIN, "is-active", unit_name(config)).strip() == "active"
+                    and run(runner, SYSTEMCTL_BIN, "is-enabled", unit_name(config)).strip() == "enabled",
                     "managed forwarding unit is not active and enabled")
         change = "NOOP"
     else:
@@ -632,69 +709,83 @@ def apply(config: dict[str, Any], manifest: dict[str, Any], role: str, approved:
             return "NOOP"
         files = render(config, manifest, role)
         created: list[Path] = []
-        forwarding_attempted = False
-        guard_attempted = False
+        progress = {"forwarding": False, "guard": False}
         try:
-            if role == "target":
-                # No password, home or shell; do not adopt an existing account.
-                run(runner, "/usr/sbin/useradd", "--system", "--no-create-home",
-                    "--user-group", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin",
-                    manifest["forwarding"]["user"])
-                verify_account(manifest, runner)
             for path, value in files.items():
                 write_new(path, value)
                 created.append(path)
             if role == "target":
-                run(runner, "/usr/sbin/sshd", "-t")
-                verify_restrictions(config, manifest, runner)
-                require(sha(effective(config, manifest, runner, operator=True).encode())
-                        == plan["observed"]["operatorEffective"], "existing operator SSH configuration changed")
-                run(runner, "/usr/bin/systemctl", "reload", "ssh.service")
+                _activate_target(config, manifest, plan, runner)
             else:
-                run(runner, "/usr/bin/systemd-analyze", "verify",
-                    str(Path("/etc/systemd/system") / f"eternal-{config['service']}-forward.service"))
-                run(runner, "/usr/bin/systemd-analyze", "verify",
-                    str(Path("/etc/systemd/system") / guard_name(config)))
-                run(runner, "/usr/sbin/nft", "-c", "-f", str(BASE / config["service"] / "firewall.nft"))
-                verify_docker(config, runner, check_config=True)
-                run(runner, "/usr/bin/systemctl", "daemon-reload")
-                # Start guard before assigning the IP (the order is in the unit).
-                # Never remove the table on an unknown outcome. Caddy stays off.
-                guard_attempted = True
-                run(runner, "/usr/bin/systemctl", "start", guard_name(config))
-                verify_guard(config, manifest, runner)
-                run(runner, "/usr/bin/systemctl", "enable", guard_name(config))
-                forwarding_attempted = True
-                run(runner, "/usr/bin/systemctl", "start", unit_name(config))
-                wait_forward(manifest["forwarding"]["localPort"])
-                run(runner, "/usr/bin/systemctl", "enable", unit_name(config))
+                _activate_gateway(config, manifest, runner, progress)
             write_new(BASE / config["service"] / f"{role}.receipt.json", plan["identity"] + "\n", 0o600)
         except BaseException:
-            if forwarding_attempted:
-                # If stopping the newly installed unit fails, retain all managed
-                # inputs for operator recovery instead of orphaning a process.
-                run(runner, "/usr/bin/systemctl", "disable", "--now", unit_name(config))
-            if guard_attempted:
-                run(runner, "/usr/bin/systemctl", "disable", "--now", guard_name(config))
-                raise EternalError("partial Host apply: guard inputs retained; Owner reconciliation required") from None
-            # Retain the guard inputs if the table may have been created,
-            # including a failed unit start after a successful nft transaction.
-            if role == "gateway" and table_exists(config, runner):
-                raise EternalError("partial Host apply: dedicated guard retained; Owner reconciliation required") from None
-            # Never delete an account or foreign resource on an uncertain outcome.
-            # Remove only files created by this invocation whose bytes still match.
-            for path in reversed(created):
-                if read_system(path) == files[path].encode():
-                    path.unlink()
-            if role == "target":
-                # Restore the on-disk configuration to the daemon if it is valid.
-                check = runner.run(("/usr/sbin/sshd", "-t"), env=PATH_ENV, check=False, timeout=30)
-                if check.returncode == 0:
-                    run(runner, "/usr/bin/systemctl", "reload", "ssh.service")
-            else:
-                run(runner, "/usr/bin/systemctl", "daemon-reload")
+            _recover_failed_apply(config, manifest, role, runner, created, files, progress)
             raise
         return "PREPARED"
+
+
+def _activate_target(
+    config: dict[str, Any], manifest: dict[str, Any], plan: dict[str, Any], runner: Runner,
+) -> None:
+    # No password, home or shell; do not adopt an existing account.
+    run(runner, "/usr/sbin/useradd", "--system", "--no-create-home", "--user-group",
+        "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin", manifest["forwarding"]["user"])
+    verify_account(manifest, runner)
+    run(runner, SSHD_BIN, "-t")
+    verify_restrictions(config, manifest, runner)
+    before = plan["observed"]["operatorEffective"]
+    after = sha(effective(config, manifest, runner, operator=True).encode())
+    require(after == before, "existing operator SSH configuration changed")
+    run(runner, SYSTEMCTL_BIN, "reload", "ssh.service")
+
+
+def _activate_gateway(
+    config: dict[str, Any], manifest: dict[str, Any], runner: Runner, progress: dict[str, bool],
+) -> None:
+    forward_unit = SYSTEMD_DIR / unit_name(config)
+    guard_unit = SYSTEMD_DIR / guard_name(config)
+    run(runner, "/usr/bin/systemd-analyze", "verify", str(forward_unit))
+    run(runner, "/usr/bin/systemd-analyze", "verify", str(guard_unit))
+    run(runner, NFT_BIN, "-c", "-f", str(BASE / config["service"] / "firewall.nft"))
+    verify_docker(config, runner, check_config=True)
+    run(runner, SYSTEMCTL_BIN, "daemon-reload")
+    # The guard unit installs nftables before assigning the dedicated IP.
+    progress["guard"] = True
+    run(runner, SYSTEMCTL_BIN, "start", guard_name(config))
+    verify_guard(config, manifest, runner)
+    run(runner, SYSTEMCTL_BIN, "enable", guard_name(config))
+    progress["forwarding"] = True
+    run(runner, SYSTEMCTL_BIN, "start", unit_name(config))
+    wait_forward()
+    run(runner, SYSTEMCTL_BIN, "enable", unit_name(config))
+
+
+def _recover_failed_apply(
+    config: dict[str, Any],
+    manifest: dict[str, Any],
+    role: str,
+    runner: Runner,
+    created: list[Path],
+    files: dict[Path, str],
+    progress: dict[str, bool],
+) -> None:
+    if progress["forwarding"]:
+        run(runner, SYSTEMCTL_BIN, "disable", "--now", unit_name(config))
+    if progress["guard"]:
+        run(runner, SYSTEMCTL_BIN, "disable", "--now", guard_name(config))
+        raise EternalError("partial Host apply: guard inputs retained; Owner reconciliation required") from None
+    if role == "gateway" and table_exists(config, runner):
+        raise EternalError("partial Host apply: dedicated guard retained; Owner reconciliation required") from None
+    for path in reversed(created):
+        if read_system(path) == files[path].encode():
+            path.unlink()
+    if role == "target":
+        check = runner.run((SSHD_BIN, "-t"), env=PATH_ENV, check=False, timeout=30)
+        if check.returncode == 0:
+            run(runner, SYSTEMCTL_BIN, "reload", "ssh.service")
+    else:
+        run(runner, SYSTEMCTL_BIN, "daemon-reload")
 
 
 def execute(args: argparse.Namespace) -> int:
@@ -702,7 +793,9 @@ def execute(args: argparse.Namespace) -> int:
     # The caller must run a trusted root-owned Eternal installation, never a user-writable checkout.
     load_policy()
     manifest = load_manifest(args.service)
-    raw = read_system(safe_path(str(args.host_config)), private=True)
+    host_config = safe_path(str(args.host_config))
+    require(host_config == HOST_CONFIG_FILE, "Host configuration path must be /etc/eternal/host.json")
+    raw = read_system(host_config, private=True)
     require(raw is not None and len(raw) <= 1024 * 1024, "Host configuration missing or oversized")
     try:
         config = json.loads(raw)

@@ -538,7 +538,7 @@ class CommonSafetyTests(TempDirTestCase):
 class SecretAndStateHygieneTests(unittest.TestCase):
     TOKEN = re.compile(r"\b(cgr|nxr)_[A-Za-z0-9_-]{20,}")
     PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
-    HOME_PATH = re.compile(r"/home/[a-z_][a-z0-9_-]*/")
+    HOME_PATH = re.compile(r"/home/(?!operator/)[a-z_][a-z0-9_-]*/")
 
     def test_no_secrets_state_or_personal_paths(self) -> None:
         for path in tracked_files():

@@ -19,7 +19,7 @@ from .common import AdmissionError, EternalError
 
 MANIFEST_DIR = Path(__file__).resolve().parents[2] / "deployments" / "ingress"
 SERVICE_ID = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
-HOSTNAME = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*$")
+HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
 TOKEN_HASH = re.compile(r"^[0-9a-f]{64}$")
 TOKEN_VALUE = re.compile(r"^(?:cgr|nxr)_[A-Za-z0-9_-]{16,}$")
 
@@ -61,17 +61,29 @@ def validate_manifest(doc: Any, expected_service: str | None = None) -> None:
     _object(doc, "manifest", TOP_LEVEL)
     if doc["schemaVersion"] != 1:
         raise IngressError("unsupported manifest schemaVersion")
-    service = _object(doc["service"], "service", {"id", "environment", "host"})
-    if (not isinstance(service["id"], str) or not SERVICE_ID.fullmatch(service["id"])
-            or service["id"] != expected_service):
+    _validate_service(doc["service"], expected_service)
+    _validate_upstream(doc["upstream"])
+    _validate_origin(doc["origin"])
+    _validate_forwarding(doc["forwarding"])
+    _validate_authentication(doc["authentication"], doc["upstream"]["product"])
+    _validate_tls(doc["tls"])
+    _validate_cloudflare(doc["cloudflare"])
+    _validate_exposure_and_cost(doc["exposure"], doc["cost"])
+
+
+def _validate_service(value: Any, expected_service: str | None) -> None:
+    service = _object(value, "service", {"id", "environment", "host"})
+    if not isinstance(service["id"], str) or not SERVICE_ID.fullmatch(service["id"]) or service["id"] != expected_service:
         raise IngressError("service ID does not match the requested service")
     if not isinstance(service["environment"], str) or not SERVICE_ID.fullmatch(service["environment"]):
         raise IngressError("invalid service environment")
     if not isinstance(service["host"], str) or not service["host"].strip():
         raise IngressError("service host identity is required")
 
+
+def _validate_upstream(value: Any) -> None:
     upstream = _object(
-        doc["upstream"], "upstream",
+        value, "upstream",
         {"product", "version", "artifact", "host", "port", "path", "contract", "hostHeader", "externalHost"},
     )
     if upstream["product"] not in {"chronos-graph", "nexus"}:
@@ -99,7 +111,8 @@ def validate_manifest(doc: Any, expected_service: str | None = None) -> None:
     if upstream["product"] == "chronos-graph" and upstream["path"] != "/mcp":
         raise IngressError("ChronosGraph remote endpoint must use /mcp")
 
-    origin = _object(doc["origin"], "origin", {"hostname", "address", "port"})
+def _validate_origin(value: Any) -> None:
+    origin = _object(value, "origin", {"hostname", "address", "port"})
     if not isinstance(origin["hostname"], str) or not HOSTNAME.fullmatch(origin["hostname"]):
         raise IngressError("origin.hostname must be a DNS hostname")
     try:
@@ -110,7 +123,8 @@ def validate_manifest(doc: Any, expected_service: str | None = None) -> None:
         raise IngressError("origin.address must be a dedicated non-loopback IPv4 address")
     _port(origin["port"], "origin.port")
 
-    forwarding = _object(doc["forwarding"], "forwarding", {"user", "localPort", "sourceAddress", "targetHostKeyRef"})
+def _validate_forwarding(value: Any) -> None:
+    forwarding = _object(value, "forwarding", {"user", "localPort", "sourceAddress", "targetHostKeyRef"})
     if not isinstance(forwarding["user"], str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", forwarding["user"]):
         raise IngressError("invalid forwarding user")
     _port(forwarding["localPort"], "forwarding.localPort")
@@ -121,21 +135,24 @@ def validate_manifest(doc: Any, expected_service: str | None = None) -> None:
     if not isinstance(forwarding["targetHostKeyRef"], str) or not forwarding["targetHostKeyRef"].startswith("hostkey://"):
         raise IngressError("forwarding requires a host-key reference")
 
-    auth = _object(doc["authentication"], "authentication", {"adapter", "credentialRef", "project", "tools"})
-    if auth["adapter"] != upstream["product"] or not isinstance(auth["credentialRef"], str) or not auth["credentialRef"].startswith("secret://"):
+def _validate_authentication(value: Any, product: str) -> None:
+    auth = _object(value, "authentication", {"adapter", "credentialRef", "project", "tools"})
+    if auth["adapter"] != product or not isinstance(auth["credentialRef"], str) or not auth["credentialRef"].startswith("secret://"):
         raise IngressError("authentication adapter or credential reference is invalid")
     if not isinstance(auth["project"], str) or not auth["project"] or not isinstance(auth["tools"], list) or not auth["tools"]:
         raise IngressError("authentication project and restricted tool list are required")
     if not all(isinstance(x, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", x) for x in auth["tools"]):
         raise IngressError("invalid tool allowlist")
 
-    tls = _object(doc["tls"], "tls", {"mode", "emailRef", "dnsTokenRef", "renewalImage"})
+def _validate_tls(value: Any) -> None:
+    tls = _object(value, "tls", {"mode", "emailRef", "dnsTokenRef", "renewalImage"})
     if tls["mode"] != "dns-01" or not all(isinstance(tls[x], str) and tls[x].startswith("secret://") for x in ("emailRef", "dnsTokenRef")):
         raise IngressError("TLS requires DNS-01 and secret references")
     if not isinstance(tls["renewalImage"], str) or not tls["renewalImage"]:
         raise IngressError("TLS renewal image candidate is required")
 
-    cf = _object(doc["cloudflare"], "cloudflare", {"accountId", "tunnelId", "portalId", "serverId", "routeId", "policyId"})
+def _validate_cloudflare(value: Any) -> None:
+    cf = _object(value, "cloudflare", {"accountId", "tunnelId", "portalId", "serverId", "routeId", "policyId"})
     for key in ("accountId", "tunnelId", "portalId", "serverId"):
         if not isinstance(cf[key], str) or not cf[key]:
             raise IngressError(f"cloudflare.{key} identity is required")
@@ -143,12 +160,13 @@ def validate_manifest(doc: Any, expected_service: str | None = None) -> None:
         if cf[key] is not None and (not isinstance(cf[key], str) or not cf[key]):
             raise IngressError(f"cloudflare.{key} must be null or a resource identity")
 
-    exposure = _object(doc["exposure"], "exposure", {"privateOnly", "publicFallback", "dnsOverride", "policyEvidenceRef"})
+def _validate_exposure_and_cost(exposure_value: Any, cost_value: Any) -> None:
+    exposure = _object(exposure_value, "exposure", {"privateOnly", "publicFallback", "dnsOverride", "policyEvidenceRef"})
     if exposure["privateOnly"] is not True or exposure["publicFallback"] is not False or exposure["dnsOverride"] is not False:
         raise IngressError("only private ingress without public fallback or DNS override is allowed")
     if not isinstance(exposure["policyEvidenceRef"], str) or not exposure["policyEvidenceRef"].startswith("evidence://"):
         raise IngressError("Gateway policy effectiveness evidence reference is required")
-    cost = _object(doc["cost"], "cost", {"policy", "ownerApprovalRef", "billingEvidenceRef"})
+    cost = _object(cost_value, "cost", {"policy", "ownerApprovalRef", "billingEvidenceRef"})
     if cost["policy"] != "policies/cost-policy.yaml":
         raise IngressError("cost policy source cannot be changed")
     if cost["ownerApprovalRef"] is not None and not str(cost["ownerApprovalRef"]).startswith("approval://"):
@@ -182,30 +200,19 @@ def plan(doc: dict[str, Any], state_path: Path | None = None) -> dict[str, Any]:
     state = _read_state(state_path) if state_path else None
     same = state is not None and state.get("desired") == desired
     conflict = state is not None and state.get("serviceId") != doc["service"]["id"]
-    blockers = [
-        "cost entitlement and billing evidence are not verified at runtime",
-        "Gateway/Access policy effectiveness for the initial resolved IP is not verified",
-        "live Host and Cloudflare adapters are not implemented",
-        "cross-service IP, port and Cloudflare resource conflicts are not discovered",
-    ]
-    if doc["upstream"]["product"] == "nexus":
-        blockers.append("Nexus contract v3.0.0 explicitly excludes Cloudflare Tunnel")
-        if doc["upstream"]["externalHost"] == "owner-required.invalid" or doc["upstream"]["hostHeader"] == "owner-required.invalid":
-            blockers.append("Nexus externalHost requires an Owner-approved value")
-    if state is not None and state.get("backend") != "fixture-only":
-        blockers.append("state backend is not recognized by the fixture lifecycle")
-    if conflict:
-        blockers.append("state is owned by a different service")
-    if not re.search(r"@sha256:[0-9a-f]{64}$", doc["tls"]["renewalImage"]):
-        blockers.append("Certbot DNS-01 image digest is unresolved")
-    if any(str(value).startswith("fixture-") for value in doc["cloudflare"].values() if value is not None):
-        blockers.append("Cloudflare resource identities are fixture placeholders, not discovered live identities")
+    blockers = _plan_blockers(doc, state, conflict)
+    if same:
+        change = "NOOP"
+    elif state is None:
+        change = "CREATE_OR_UPDATE"
+    else:
+        change = "DRIFT"
     body = {
         "schemaVersion": 1,
         "serviceId": doc["service"]["id"],
         "desired": desired,
         "current": state.get("desired") if state else None,
-        "change": "NOOP" if same else ("CREATE_OR_UPDATE" if state is None else "DRIFT"),
+        "change": change,
         "resourceConflict": conflict if state is not None else "UNKNOWN",
         "requiredPermissions": ["Cloudflare Zero Trust route/policy read", "Host ingress read"],
         "cost": "BLOCKED_UNKNOWN",
@@ -217,6 +224,40 @@ def plan(doc: dict[str, Any], state_path: Path | None = None) -> dict[str, Any]:
     }
     body["planId"] = canonical_digest(body)
     return body
+
+
+def _plan_blockers(doc: dict[str, Any], state: dict[str, Any] | None, conflict: bool) -> list[str]:
+    blockers = [
+        "cost entitlement and billing evidence are not verified at runtime",
+        "Gateway/Access policy effectiveness for the initial resolved IP is not verified",
+        "live Host and Cloudflare adapters are not implemented",
+        "cross-service IP, port and Cloudflare resource conflicts are not discovered",
+    ]
+    blockers.extend(_upstream_blockers(doc))
+    blockers.extend(_state_blockers(state, conflict))
+    if not re.search(r"@sha256:[0-9a-f]{64}$", doc["tls"]["renewalImage"]):
+        blockers.append("Certbot DNS-01 image digest is unresolved")
+    if any(str(value).startswith("fixture-") for value in doc["cloudflare"].values() if value is not None):
+        blockers.append("Cloudflare resource identities are fixture placeholders, not discovered live identities")
+    return blockers
+
+
+def _upstream_blockers(doc: dict[str, Any]) -> list[str]:
+    if doc["upstream"]["product"] != "nexus":
+        return []
+    blockers = ["Nexus contract v3.0.0 explicitly excludes Cloudflare Tunnel"]
+    if "owner-required.invalid" in (doc["upstream"]["externalHost"], doc["upstream"]["hostHeader"]):
+        blockers.append("Nexus externalHost requires an Owner-approved value")
+    return blockers
+
+
+def _state_blockers(state: dict[str, Any] | None, conflict: bool) -> list[str]:
+    blockers = []
+    if state is not None and state.get("backend") != "fixture-only":
+        blockers.append("state backend is not recognized by the fixture lifecycle")
+    if conflict:
+        blockers.append("state is owned by a different service")
+    return blockers
 
 
 def _read_state(path: Path) -> dict[str, Any] | None:
@@ -293,7 +334,12 @@ def adopt_fixture(doc: dict[str, Any], discovery_path: Path, state_path: Path, a
 
 def credential_hash(output: str, product: str) -> str:
     """Validate the upstream two-line token/hash contract without returning token material."""
-    expected_prefix = "cgr_" if product == "chronos-graph" else "nxr_" if product == "nexus" else None
+    if product == "chronos-graph":
+        expected_prefix = "cgr_"
+    elif product == "nexus":
+        expected_prefix = "nxr_"
+    else:
+        expected_prefix = None
     if expected_prefix is None:
         raise IngressError("unknown credential product")
     lines = output.splitlines()

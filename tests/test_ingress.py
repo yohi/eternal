@@ -93,13 +93,15 @@ class IngressFixtureLifecycleTests(unittest.TestCase):
             current = json.loads(state.read_text())
             current["desired"]["origin"]["port"] = 9443
             state.write_text(json.dumps(current))
+            drift_plan_id = plan(doc, state)["planId"]
             with self.assertRaisesRegex(EternalError, "drift"):
-                apply_fixture(doc, state, plan(doc, state)["planId"])
+                apply_fixture(doc, state, drift_plan_id)
 
             current["serviceId"] = "other-service"
             state.write_text(json.dumps(current))
+            foreign_plan_id = plan(doc, state)["planId"]
             with self.assertRaisesRegex(EternalError, "different service"):
-                apply_fixture(doc, state, plan(doc, state)["planId"])
+                apply_fixture(doc, state, foreign_plan_id)
 
     def test_fixture_adopt_checks_discovered_identity_and_noop_apply(self) -> None:
         doc = load_manifest("chronos-graph")

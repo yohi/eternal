@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from .common import EternalError
 from .policy import AdmissionContext, evaluate_admission, load_policy
@@ -157,73 +158,102 @@ def cmd_ingress(args: argparse.Namespace) -> int:
 
     operation = args.ingress_command
     if operation == "doctor":
-        print(json.dumps({
-            "manifest": "supported",
-            "plan": "read-only",
-            "fixtureLifecycle": ["apply", "adopt", "idempotency"],
-            "cloudflareDiscovery": "read-only",
-            "liveHost": "BLOCKED",
-            "cloudflareMutation": "BLOCKED",
-            "tlsIssueOrRenew": "BLOCKED",
-            "credentialRotation": "BLOCKED",
-            "nexusCloudflareTunnel": "BLOCKED_BY_UPSTREAM_CONTRACT",
-        }, indent=2))
-        return 0
+        return _ingress_doctor()
     if operation == "discover":
-        from .cloudflare_ingress import CloudflareReadOnly
-
-        token = os.environ.get("ETERNAL_CLOUDFLARE_API_TOKEN")
-        if not token:
-            raise EternalError("ETERNAL_CLOUDFLARE_API_TOKEN is required for read-only Cloudflare discovery")
-        inventory = CloudflareReadOnly(args.account_id, token).inventory(
-            args.tunnel_id, args.portal_id, args.server_id
-        )
-        print(json.dumps(inventory, indent=2, sort_keys=True))
-        return 0
+        return _ingress_discover(args)
     if operation == "credential-check":
-        digest = remote_ingress.credential_hash(sys.stdin.read(), args.product)
-        print(f"PASS token_sha256={digest}")
-        return 0
+        return _ingress_credential_check(args, remote_ingress)
+    return _ingress_lifecycle(args, remote_ingress)
 
+
+def _ingress_doctor() -> int:
+    print(json.dumps({
+        "manifest": "supported",
+        "plan": "read-only",
+        "fixtureLifecycle": ["apply", "adopt", "idempotency"],
+        "cloudflareDiscovery": "read-only",
+        "liveHost": "BLOCKED",
+        "cloudflareMutation": "BLOCKED",
+        "tlsIssueOrRenew": "BLOCKED",
+        "credentialRotation": "BLOCKED",
+        "nexusCloudflareTunnel": "BLOCKED_BY_UPSTREAM_CONTRACT",
+    }, indent=2))
+    return 0
+
+
+def _ingress_discover(args: argparse.Namespace) -> int:
+    from .cloudflare_ingress import CloudflareReadOnly
+
+    token = os.environ.get("ETERNAL_CLOUDFLARE_API_TOKEN")
+    if not token:
+        raise EternalError("ETERNAL_CLOUDFLARE_API_TOKEN is required for read-only Cloudflare discovery")
+    inventory = CloudflareReadOnly(args.account_id, token).inventory(args.tunnel_id, args.portal_id, args.server_id)
+    print(json.dumps(inventory, indent=2, sort_keys=True))
+    return 0
+
+
+def _ingress_credential_check(args: argparse.Namespace, remote_ingress: Any) -> int:
+    digest = remote_ingress.credential_hash(sys.stdin.read(), args.product)
+    print(f"PASS token_sha256={digest}")
+    return 0
+
+
+def _ingress_lifecycle(args: argparse.Namespace, remote_ingress: Any) -> int:
     manifest = remote_ingress.load_manifest(args.service, args.manifest)
+    operation = args.ingress_command
     state = getattr(args, "state", None)
     if operation == "plan":
-        result = remote_ingress.plan(manifest, state)
-        print(json.dumps(result, indent=2, sort_keys=True))
+        print(json.dumps(remote_ingress.plan(manifest, state), indent=2, sort_keys=True))
         return 0
     if operation == "apply":
-        if not args.fixture:
-            remote_ingress.refuse_live("apply", manifest["upstream"]["product"])
-        if state is None:
-            raise EternalError("fixture apply requires --state")
-        changed = remote_ingress.apply_fixture(manifest, state, args.approved_plan)
-        print("FIXTURE_APPLIED" if changed else "FIXTURE_NOOP")
-        return 0
+        return _ingress_apply(args, manifest, state, remote_ingress)
     if operation == "adopt":
-        if not args.fixture:
-            remote_ingress.refuse_live("adopt", manifest["upstream"]["product"])
-        if state is None:
-            raise EternalError("fixture adopt requires --state")
-        changed = remote_ingress.adopt_fixture(manifest, args.discovery_file, state, args.approve_identity)
-        print("FIXTURE_ADOPTED" if changed else "FIXTURE_NOOP")
-        return 0
+        return _ingress_adopt(args, manifest, state, remote_ingress)
     if operation in {"status", "verify"}:
-        if state is None:
-            raise EternalError(f"{operation} requires a host-local --state path")
-        current = remote_ingress._read_state(state)  # noqa: SLF001
-        if current is None:
-            print("UNKNOWN not managed")
-            return 3
-        if current.get("backend") != "fixture-only":
-            raise EternalError("live or unknown state backend cannot be verified by this fixture-only implementation")
-        if current.get("serviceId") != args.service:
-            raise EternalError("state belongs to another service")
-        desired = remote_ingress.plan(manifest, state)["desired"]
-        matches = current.get("desired") == desired
-        print(("PASS" if matches else "DRIFT") + f" backend={current.get('backend', 'unknown')}")
-        return 0 if matches else 3
+        return _ingress_status(args, manifest, state, remote_ingress)
     remote_ingress.refuse_live(operation, manifest["upstream"]["product"])
     return 4
+
+
+def _ingress_apply(args: argparse.Namespace, manifest: dict[str, Any], state: Path | None,
+                   remote_ingress: Any) -> int:
+    if not args.fixture:
+        remote_ingress.refuse_live("apply", manifest["upstream"]["product"])
+    if state is None:
+        raise EternalError("fixture apply requires --state")
+    changed = remote_ingress.apply_fixture(manifest, state, args.approved_plan)
+    print("FIXTURE_APPLIED" if changed else "FIXTURE_NOOP")
+    return 0
+
+
+def _ingress_adopt(args: argparse.Namespace, manifest: dict[str, Any], state: Path | None,
+                   remote_ingress: Any) -> int:
+    if not args.fixture:
+        remote_ingress.refuse_live("adopt", manifest["upstream"]["product"])
+    if state is None:
+        raise EternalError("fixture adopt requires --state")
+    changed = remote_ingress.adopt_fixture(manifest, args.discovery_file, state, args.approve_identity)
+    print("FIXTURE_ADOPTED" if changed else "FIXTURE_NOOP")
+    return 0
+
+
+def _ingress_status(args: argparse.Namespace, manifest: dict[str, Any], state: Path | None,
+                    remote_ingress: Any) -> int:
+    operation = args.ingress_command
+    if state is None:
+        raise EternalError(f"{operation} requires a host-local --state path")
+    current = remote_ingress._read_state(state)  # noqa: SLF001
+    if current is None:
+        print("UNKNOWN not managed")
+        return 3
+    if current.get("backend") != "fixture-only":
+        raise EternalError("live or unknown state backend cannot be verified by this fixture-only implementation")
+    if current.get("serviceId") != args.service:
+        raise EternalError("state belongs to another service")
+    desired = remote_ingress.plan(manifest, state)["desired"]
+    matches = current.get("desired") == desired
+    print(("PASS" if matches else "DRIFT") + f" backend={current.get('backend', 'unknown')}")
+    return 0 if matches else 3
 
 
 def _admission_check(dep, action: str, image_id: str | None = None) -> int:  # noqa: ANN001

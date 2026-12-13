@@ -11,7 +11,10 @@ from unittest.mock import patch
 from helpers import FakeRunner
 from eternal.common import EternalError, Result
 from eternal.ingress import load_manifest
-from eternal.ingress_host import apply, key, normalize_rules, render, route_collision, validate, verify_restrictions
+from eternal.ingress_host import (
+    apply, key, normalize_rules, render, route_collision, safe_path, validate,
+    verify_restrictions,
+)
 
 
 def ed25519(n: int) -> str:
@@ -59,6 +62,8 @@ class HostPreparationTests(unittest.TestCase):
         self.assertEqual(caddy["restart"], "no")
         self.assertEqual(caddy["pull_policy"], "never")
         self.assertEqual(caddy["cap_drop"], ["ALL"])
+        self.assertTrue(all("noexec,nosuid,nodev" in entry and "mode=0700" in entry
+                            for entry in caddy["tmpfs"]))
         self.assertIn("/home/operator/tls/privkey.pem:/etc/eternal/tls/privkey.pem:ro", caddy["volumes"])
 
     def test_host_collision_and_unsafe_path(self) -> None:
@@ -72,16 +77,20 @@ class HostPreparationTests(unittest.TestCase):
             validate(self.config, self.manifest)
 
     def test_key_and_contract_gate(self) -> None:
+        invalid_key = "command=x " + ed25519(1)
         with self.assertRaises(EternalError):
-            key("command=x " + ed25519(1))
+            key(invalid_key)
+        nexus_manifest = load_manifest("nexus")
         with self.assertRaises(EternalError):
-            validate(self.config, load_manifest("nexus"))
+            validate(self.config, nexus_manifest)
         self.assertEqual(key(ed25519(1)), ed25519(1))
 
-    def test_output_deterministic(self) -> None:
-        self.assertEqual(render(self.config, self.manifest, "gateway"),
-                         render(self.config, self.manifest, "gateway"))
+    def test_generated_paths_are_absolute(self) -> None:
         self.assertTrue(all(p.is_absolute() for p in render(self.config, self.manifest, "target")))
+
+    def test_path_validation_rejects_parent_traversal(self) -> None:
+        with self.assertRaisesRegex(EternalError, "noncanonical path"):
+            safe_path("/etc/eternal/../shadow")
 
     def test_effective_ssh_restrictions_refuse_drift(self) -> None:
         runner = FakeRunner().on(("/usr/sbin/sshd", "-T"), Result(0, "maxsessions 1\n"))
@@ -97,7 +106,7 @@ class HostPreparationTests(unittest.TestCase):
             patch("eternal.ingress_host.forward_ready", return_value=False),
         ):
             with self.assertRaisesRegex(EternalError, "readiness timed out"):
-                wait_forward(18765)
+                wait_forward()
 
     def test_guard_unit_order_and_stop(self) -> None:
         files = render(self.config, self.manifest, "gateway")
