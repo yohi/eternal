@@ -9,7 +9,7 @@ AIエージェント向けサービスの共通インフラ・デプロイ管理
 Eternalは、プロダクトの開発リポジトリから独立して、運用者が管理する稼働環境を管理します。自前の計算資源と必要なクラウドサービスを組み合わせ、従量課金を発生させない運用を目指します。
 
 > [!IMPORTANT]
-> ChronosGraph v3.3.1とNexus v3.0.0のデプロイ定義を実装しています。実行した選択テストは[検証記録](docs/verification.md)に記載していますが、全テスト、lint、ビルド、実環境での検証が完了したことを示すものではありません。サービスのデプロイ、成果物のビルド、クラウドリソース管理、CIの有効化は行っていません。実環境での操作には個別のOwner承認が必要です。
+> ChronosGraph v3.3.1とNexus v3.0.0のデプロイ定義を実装しています。Remote ingressは厳格なManifest、読み取り専用Plan、読み取り専用Cloudflare Discovery、隔離FixtureのLifecycle検証に対応しています。Create-only Host準備、論理IDと物理Hostの対応、短期のOwner確認Target Evidence、読み取り専用Gateway Binding Planも実装済みですが、Host上では未検証です。Evidence再検証を組み込んだForwarding Apply経路と信頼できる隔離実行境界がないため、Forwardingは停止中です。恒久・無人Forwardingも停止中です。Cloudflare変更、Origin起動、TLS操作、実環境Lifecycleも停止しています。検証結果はCommitごとに記録します。詳細は[検証記録](docs/verification.md)を参照してください。サービスのデプロイ、成果物のビルド、クラウドリソース管理、CIの有効化は行っていません。実環境での操作には個別のOwner承認が必要です。
 
 ## このリポジトリの使い方
 

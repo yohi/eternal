@@ -1,13 +1,13 @@
 # Operations
 
-This guide covers the operator workflow shared by every Eternal deployment. Service runbooks: [ChronosGraph](operations/chronos-graph.md) and [Nexus](operations/nexus.md). [SPEC.md](../SPEC.md#5-deployment-implementation) is the normative contract; the [verification record](verification.md) lists what has and has not been observed.
+This guide covers the operator workflow shared by every Eternal deployment. Service runbooks: [ChronosGraph](operations/chronos-graph.md), [Nexus](operations/nexus.md), [Remote MCP ingress](operations/remote-ingress.md), and the [isolated Linux acceptance lab](operations/isolated-lab.md). [SPEC.md](../SPEC.md#5-deployment-implementation) is the normative contract; the [verification record](verification.md) lists what has and has not been observed.
 
 > [!IMPORTANT]
 > No service is deployed. Every live action below requires a separate Owner authorization for the exact host, artifact, exposure and data scope. A passing command or test does not authorize the next step.
 
 ## Tooling
 
-`bin/eternalctl` is a stdlib-only Python 3.12+ CLI. It reads a host-local configuration file, evaluates the admission record against the canonical [cost policy](../policies/cost-policy.yaml), runs fail-closed preflight checks and then drives Docker Compose (ChronosGraph) or systemd (Nexus). It never contacts cloud APIs, never changes Tailscale, DNS or ACLs, and never deletes service data.
+`bin/eternalctl` is a stdlib-only Python 3.12+ CLI. It reads a host-local configuration file, evaluates the admission record against the canonical [cost policy](../policies/cost-policy.yaml), runs fail-closed preflight checks and then drives Docker Compose (ChronosGraph) or systemd (Nexus). Remote MCP ingress includes strict manifest validation, read-only plans and Cloudflare discovery, fixture-only lifecycle testing, create-only Host preparation, logical/physical Host identity mapping and Owner-mediated Target Evidence binding. Host preparation and evidence are unverified on real Hosts. A read-only Evidence revalidation primitive exists, but forwarding activation remains blocked because no trusted isolated execution boundary or forwarding Apply path integrates it. Cloudflare mutation and Origin activation remain blocked; see the [ingress runbook](operations/remote-ingress.md).
 
 ```bash
 bin/eternalctl policy-check
