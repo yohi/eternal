@@ -1,6 +1,6 @@
 # Operations
 
-This guide covers the operator workflow shared by every Eternal deployment. Service runbooks: [ChronosGraph](operations/chronos-graph.md), [Nexus](operations/nexus.md), and [Remote MCP ingress](operations/remote-ingress.md). [SPEC.md](../SPEC.md#5-deployment-implementation) is the normative contract; the [verification record](verification.md) lists what has and has not been observed.
+This guide covers the operator workflow shared by every Eternal deployment. Service runbooks: [ChronosGraph](operations/chronos-graph.md), [Nexus](operations/nexus.md), [Remote MCP ingress](operations/remote-ingress.md), and the [isolated Linux acceptance lab](operations/isolated-lab.md). [SPEC.md](../SPEC.md#5-deployment-implementation) is the normative contract; the [verification record](verification.md) lists what has and has not been observed.
 
 > [!IMPORTANT]
 > No service is deployed. Every live action below requires a separate Owner authorization for the exact host, artifact, exposure and data scope. A passing command or test does not authorize the next step.
