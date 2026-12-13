@@ -2,6 +2,37 @@
 
 Offline evidence for the Eternal deployment definitions. Result values: `OBSERVED` (execution and success are supported by the cited evidence), `OBSERVED_FAIL` (an observed execution failed), `NOT_RUN` (not executed, with reason), `NOT_VERIFIED` (execution, result or tested identity cannot be established), and `BLOCKED` (a required authorization or prerequisite is missing). Fixture and static results are not live evidence; see [SPEC §3.5](../SPEC.md#35-verification-and-rollout).
 
+## Remote MCP provisioning feature branch
+
+The following checks were executed against the working tree based on
+`0ecb99ab3e000cf228be4948079c8d079817f8ce`, on branch
+`feat/remote-mcp-provisioning`. They verify offline code and fixtures only.
+They do not establish live Host, Cloudflare, TLS, credential or product
+deployment behavior.
+
+```yaml
+make_test:
+  result: OBSERVED
+  report: "320 passed, 4 root-mode tests skipped by default (324 tests run)"
+  scope: "Working tree; includes Remote MCP manifest, plan, fixture apply/adopt, credential and existing regression tests"
+make_lint:
+  result: OBSERVED
+  report: "ruff and markdownlint-cli2 passed"
+git_diff_check:
+  result: OBSERVED
+  report: "git diff --check exited 0"
+live_host_apply: NOT_RUN
+live_cloudflare_apply: NOT_RUN
+chronosgraph_adopt: NOT_RUN
+nexus_deployment: NOT_RUN
+```
+
+Remote ingress implementation coverage is intentionally partial: no live Host
+or Cloudflare adapter, TLS issuance/renewal, secure rollback/disable backend,
+runtime billing admission, or effective Gateway/Access policy verification is
+implemented. The CLI reports those operations as BLOCKED rather than treating
+fixture success as production acceptance.
+
 ## Execution identity and retained report
 
 The retained aggregate offline-test report is in [PR #6](https://github.com/yohi/eternal/pull/6), the implementation PR immediately preceding this documentation PR. Its final head was `787c2998addf43162e57d075cd65887aeb47f04c`. The PR description reports `make test` as 105 OK with two root-only tests skipped, `make test-root` as 2 OK in a network-less container, and `make lint` as clean. Where the report does not establish a command's tested SHA, time, or result, the historical observation is recorded as `NOT_VERIFIED`; it is not evidence for the current PR #7 head.

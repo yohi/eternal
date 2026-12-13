@@ -153,6 +153,12 @@ At start, Eternal writes the proxy and Nexus unit/configuration, reloads systemd
 
 Both services listen on loopback. Private HTTPS uses Tailscale Serve to the loopback port (Nexus on 443 because `externalHost` accepts only the bare host or port 443; ChronosGraph on 8443 with exact Host allow-list entries). `ingress plan` prints a command for an Owner to run manually; `ingress check` checks the configured Serve mapping and disabled Funnel read-only. Neither operation invokes admission or runs/controls the manual Tailscale command. Before actual exposure, the Owner must approve the exact private ingress and separately obtain a passing `admission-check --action ingress`; that check is a decision aid, not a technical gate around the manual command. An unavailable Tailscale CLI is UNKNOWN, never success.
 
+### 5.6 Remote MCP provisioning boundary
+
+`eternalctl ingress` validates strict JSON manifests under `deployments/ingress/` and emits a read-only plan with a stable identity. Fixture-only `apply` and `adopt` exercise plan binding, ownership and idempotency against isolated state. The fixture backend is not a live admission or deployment mechanism. Host provisioning, Cloudflare mutation, TLS issuance/renewal, live credential registration/rotation, live adopt, disable and rollback are BLOCKED until scoped adapters, runtime billing evidence, Owner approval and safe compensation are implemented and verified. Plans must fail closed on unknown cost, unverified Cloudflare policy effectiveness, placeholder identities, drift, and upstream contract exclusions. Nexus v3.0.0 explicitly excludes Cloudflare Tunnel; Eternal must not bypass that upstream contract.
+
+See the [Remote MCP ingress runbook](docs/operations/remote-ingress.md) for the implemented commands and current blockers.
+
 ## 6. Acceptance boundary
 
 The architecture contract is ready for Owner decision when hosting admission, responsibility boundaries, the first pilot and explicit blockers are documented and reconciled with the cost policy. The deployment definitions in §5 are ready for an Owner pilot decision when their offline verification is recorded in [docs/verification.md](docs/verification.md). The first deployment still requires an eligible built artifact, verified host and billing terms, approved authorization and environment, and actual runtime evidence. No live deployment, cost enforcement, authorization or recovery is established by this contract or by offline tests alone.

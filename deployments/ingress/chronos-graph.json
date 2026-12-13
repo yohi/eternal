@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "service": {
+    "id": "chronos-graph",
+    "environment": "eternal-synthetic",
+    "host": "8766fd0505d1a34a0f3fb63a4a2055243a3d9a85"
+  },
+  "upstream": {
+    "product": "chronos-graph",
+    "version": "v3.3.1",
+    "artifact": "source:6f9ed86f2b157e8cfb86287934b458a36624f26f;image:sha256:dc763d6b2fa685cdb9369ab56b5e8dcbe15b4974fb5dd21bd1d6a8d577a09e09",
+    "host": "127.0.0.1",
+    "port": 8765,
+    "path": "/mcp",
+    "contract": "chronos-graph-v3.3.1",
+    "hostHeader": "127.0.0.1:8765",
+    "externalHost": null
+  },
+  "origin": {
+    "hostname": "chronos-origin.y-ohi.com",
+    "address": "10.254.253.1",
+    "port": 8443
+  },
+  "forwarding": {
+    "user": "eternal-forward",
+    "localPort": 18765,
+    "sourceAddress": "192.168.1.103",
+    "targetHostKeyRef": "hostkey://ai-agent-pc"
+  },
+  "authentication": {
+    "adapter": "chronos-graph",
+    "credentialRef": "secret://chronos-graph/cloudflare-portal-pilot",
+    "project": "eternal-synthetic",
+    "tools": ["memory_save", "memory_search"]
+  },
+  "tls": {
+    "mode": "dns-01",
+    "emailRef": "secret://acme/account-email",
+    "dnsTokenRef": "secret://cloudflare/dns-01-token",
+    "renewalImage": "UNPINNED:certbot/dns-cloudflare"
+  },
+  "cloudflare": {
+    "accountId": "fixture-account-chronos",
+    "tunnelId": "fixture-existing-tunnel",
+    "portalId": "fixture-personal-portal",
+    "serverId": "chronos-graph",
+    "routeId": null,
+    "policyId": null
+  },
+  "exposure": {
+    "privateOnly": true,
+    "publicFallback": false,
+    "dnsOverride": false,
+    "policyEvidenceRef": "evidence://owner-review-required/initial-resolved-ip"
+  },
+  "cost": {
+    "policy": "policies/cost-policy.yaml",
+    "ownerApprovalRef": null,
+    "billingEvidenceRef": null
+  }
+}

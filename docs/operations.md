@@ -1,13 +1,13 @@
 # Operations
 
-This guide covers the operator workflow shared by every Eternal deployment. Service runbooks: [ChronosGraph](operations/chronos-graph.md) and [Nexus](operations/nexus.md). [SPEC.md](../SPEC.md#5-deployment-implementation) is the normative contract; the [verification record](verification.md) lists what has and has not been observed.
+This guide covers the operator workflow shared by every Eternal deployment. Service runbooks: [ChronosGraph](operations/chronos-graph.md), [Nexus](operations/nexus.md), and [Remote MCP ingress](operations/remote-ingress.md). [SPEC.md](../SPEC.md#5-deployment-implementation) is the normative contract; the [verification record](verification.md) lists what has and has not been observed.
 
 > [!IMPORTANT]
 > No service is deployed. Every live action below requires a separate Owner authorization for the exact host, artifact, exposure and data scope. A passing command or test does not authorize the next step.
 
 ## Tooling
 
-`bin/eternalctl` is a stdlib-only Python 3.12+ CLI. It reads a host-local configuration file, evaluates the admission record against the canonical [cost policy](../policies/cost-policy.yaml), runs fail-closed preflight checks and then drives Docker Compose (ChronosGraph) or systemd (Nexus). It never contacts cloud APIs, never changes Tailscale, DNS or ACLs, and never deletes service data.
+`bin/eternalctl` is a stdlib-only Python 3.12+ CLI. It reads a host-local configuration file, evaluates the admission record against the canonical [cost policy](../policies/cost-policy.yaml), runs fail-closed preflight checks and then drives Docker Compose (ChronosGraph) or systemd (Nexus). The Remote MCP ingress commands currently provide strict manifest validation, read-only plans, and fixture-only lifecycle testing. They do not contact cloud APIs or mutate live hosts; see the [ingress runbook](operations/remote-ingress.md).
 
 ```bash
 bin/eternalctl policy-check

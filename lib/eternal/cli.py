@@ -36,6 +36,27 @@ def build_parser() -> argparse.ArgumentParser:
     policy = sub.add_parser("policy-check", help="validate the canonical cost policy against enforced invariants")
     policy.set_defaults(func=cmd_policy_check)
 
+    ingress = sub.add_parser("ingress", help="plan Remote MCP ingress (live mutations fail closed)")
+    ingress_ops = ingress.add_subparsers(dest="ingress_command", required=True)
+    doctor = ingress_ops.add_parser("doctor", help="report supported and blocked ingress capabilities")
+    doctor.set_defaults(func=cmd_ingress)
+    for name in ("plan", "apply", "verify", "status", "adopt", "renew", "disable", "rollback"):
+        command = ingress_ops.add_parser(name)
+        command.add_argument("--service", required=True, choices=("chronos-graph", "nexus"))
+        command.add_argument("--manifest", type=Path, help="service manifest (default: deployments/ingress/<service>.json)")
+        command.add_argument("--state", type=Path, help="host-local state path; never commit live state")
+        if name == "apply":
+            command.add_argument("--approved-plan", required=True, help="SHA-256 plan ID confirmed by the Owner")
+            command.add_argument("--fixture", action="store_true", help="write only an isolated fixture state file")
+        elif name == "adopt":
+            command.add_argument("--fixture", action="store_true", help="adopt only an isolated fixture")
+            command.add_argument("--discovery-file", type=Path, required=True)
+            command.add_argument("--approve-identity", required=True, help="fixture identity approval digest")
+        command.set_defaults(func=cmd_ingress)
+    credential = ingress_ops.add_parser("credential-check", help="validate credential generator stdout without displaying its token")
+    credential.add_argument("--product", choices=("chronos-graph", "nexus"), required=True)
+    credential.set_defaults(func=cmd_ingress)
+
     for service in ("chronos-graph", "nexus"):
         sp = sub.add_parser(service)
         sp.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG[service]), help="host-local configuration file")
@@ -110,6 +131,68 @@ def cmd_policy_check(args: argparse.Namespace) -> int:  # noqa: ARG001
     policy = load_policy()
     print(json.dumps({"policy": "valid", "fixedMonthlyBudgetUsd": policy["fixed_monthly_budget_usd"]}))
     return 0
+
+
+def cmd_ingress(args: argparse.Namespace) -> int:
+    from . import ingress as remote_ingress
+
+    operation = args.ingress_command
+    if operation == "doctor":
+        print(json.dumps({
+            "manifest": "supported",
+            "plan": "read-only",
+            "fixtureLifecycle": ["apply", "adopt", "idempotency"],
+            "liveHost": "BLOCKED",
+            "cloudflareMutation": "BLOCKED",
+            "tlsIssueOrRenew": "BLOCKED",
+            "credentialRotation": "BLOCKED",
+            "nexusCloudflareTunnel": "BLOCKED_BY_UPSTREAM_CONTRACT",
+        }, indent=2))
+        return 0
+    if operation == "credential-check":
+        digest = remote_ingress.credential_hash(sys.stdin.read(), args.product)
+        print(f"PASS token_sha256={digest}")
+        return 0
+
+    manifest = remote_ingress.load_manifest(args.service, args.manifest)
+    state = getattr(args, "state", None)
+    if operation == "plan":
+        result = remote_ingress.plan(manifest, state)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+    if operation == "apply":
+        if not args.fixture:
+            remote_ingress.refuse_live("apply", manifest["upstream"]["product"])
+        if state is None:
+            raise EternalError("fixture apply requires --state")
+        changed = remote_ingress.apply_fixture(manifest, state, args.approved_plan)
+        print("FIXTURE_APPLIED" if changed else "FIXTURE_NOOP")
+        return 0
+    if operation == "adopt":
+        if not args.fixture:
+            remote_ingress.refuse_live("adopt", manifest["upstream"]["product"])
+        if state is None:
+            raise EternalError("fixture adopt requires --state")
+        changed = remote_ingress.adopt_fixture(manifest, args.discovery_file, state, args.approve_identity)
+        print("FIXTURE_ADOPTED" if changed else "FIXTURE_NOOP")
+        return 0
+    if operation in {"status", "verify"}:
+        if state is None:
+            raise EternalError(f"{operation} requires a host-local --state path")
+        current = remote_ingress._read_state(state)  # noqa: SLF001
+        if current is None:
+            print("UNKNOWN not managed")
+            return 3
+        if current.get("backend") != "fixture-only":
+            raise EternalError("live or unknown state backend cannot be verified by this fixture-only implementation")
+        if current.get("serviceId") != args.service:
+            raise EternalError("state belongs to another service")
+        desired = remote_ingress.plan(manifest, state)["desired"]
+        matches = current.get("desired") == desired
+        print(("PASS" if matches else "DRIFT") + f" backend={current.get('backend', 'unknown')}")
+        return 0 if matches else 3
+    remote_ingress.refuse_live(operation, manifest["upstream"]["product"])
+    return 4
 
 
 def _admission_check(dep, action: str, image_id: str | None = None) -> int:  # noqa: ANN001
