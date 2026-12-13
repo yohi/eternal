@@ -84,6 +84,68 @@ real Target plan can pass. No Cloudflare API request or live Host operation
 was performed. `policies/cost-policy.yaml` and the Nexus Cloudflare Tunnel
 contract gate were not changed.
 
+## Host Identity Evidence binding implementation
+
+The checks below apply to implementation commit
+`fe0d6aa81593a8474c661a77ac42478612b48f69`, on top of the approved
+starting PR head `c98df6c4912a33bc595d13241ce990f35d822dc5`. Tests ran against
+the exact tracked code tree committed there. This record is a later
+documentation-only commit.
+
+```yaml
+tested_commit: fe0d6aa81593a8474c661a77ac42478612b48f69
+targeted_regression_tests:
+  result: OBSERVED_PASS
+  command: "cd tests && PYTHONPATH=../lib python3 -m unittest test_ingress test_ingress_host -v"
+  report: "46 tests passed"
+make_test:
+  result: OBSERVED_PASS
+  command: "make test"
+  report: "366 passed, 4 skipped"
+make_lint:
+  result: OBSERVED_PASS
+  command: "make lint"
+  report: "Ruff and markdownlint-cli2 passed"
+make_test_root:
+  result: OBSERVED_PASS
+  command: "make test-root"
+  report: "4 tests passed in the pre-cached, network-none Python 3.12 container"
+git_diff_check:
+  result: OBSERVED_PASS
+  command: "git diff --check"
+  report: "exit 0"
+host_identity:
+  result: OBSERVED_PASS
+  scope: "Logical hostId validation, legacy 40-hex commit refusal, physical machine-id/hostname/IP and SSH Host Key checks"
+target_evidence:
+  result: OBSERVED_PASS
+  scope: "Strict canonical JSON, digest, manifest/host/artifact/container/listener/readiness binding, challenge and freshness"
+gateway_binding:
+  result: OBSERVED_PASS
+  scope: "Owner-confirmed digest bound to current Gateway plan; stale/changed evidence, challenge, plan and expiry refused"
+forwarding_activation: BLOCKED
+live_host_apply: NOT_RUN
+isolated_host_apply: NOT_RUN
+isolated_ssh_forwarding: NOT_RUN
+origin_activation: NOT_RUN
+cloudflare_api: NOT_RUN
+credential_or_certificate_issuance: NOT_RUN
+nexus_deployment: NOT_RUN
+cost_policy_change: NOT_APPLICABLE
+nexus_tunnel_contract_change: NOT_APPLICABLE
+```
+
+All Host and cross-Host tests use FakeRunner, mocks and fixtures. The target
+readiness path is based on ChronosGraph v3.3.1's upstream `/readyz` contract.
+No Host-specific Evidence was generated or committed. The owner-managed
+transfer, live SSH Server Host Key observation, root-only file permissions,
+real Target/Gateway identity, and Gateway policy effectiveness remain
+`NOT_VERIFIED` on real Hosts. The read-only revalidation primitive does not
+start forwarding; no trusted isolated execution boundary or forwarding Apply
+path integrates it. Persistent and unattended forwarding remain `BLOCKED`.
+The tracked `policies/cost-policy.yaml` is unchanged, and Nexus remains
+`BLOCKED_BY_UPSTREAM_CONTRACT` for Cloudflare Tunnel.
+
 ## Execution identity and retained report
 
 The retained aggregate offline-test report is in [PR #6](https://github.com/yohi/eternal/pull/6), the implementation PR immediately preceding this documentation PR. Its final head was `787c2998addf43162e57d075cd65887aeb47f04c`. The PR description reports `make test` as 105 OK with two root-only tests skipped, `make test-root` as 2 OK in a network-less container, and `make lint` as clean. Where the report does not establish a command's tested SHA, time, or result, the historical observation is recorded as `NOT_VERIFIED`; it is not evidence for the current PR #7 head.
