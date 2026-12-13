@@ -41,6 +41,7 @@ NFT_BIN = "/usr/sbin/nft"
 SYSTEMCTL_BIN = "/usr/bin/systemctl"
 OPENSSL_BIN = "/usr/bin/openssl"
 FORWARD_READY_PORT = 18765
+TARGET_READY_PORT = 8765
 # Numeric network addresses preserve the exact RFC 1918 allowlist across Python versions.
 RFC1918_NETWORKS = (
     ipaddress.IPv4Network((0x0A000000, 8)),
@@ -141,6 +142,8 @@ def validate(config: Any, manifest: dict[str, Any]) -> None:
             "forwarding port differs from the measured loopback readiness endpoint")
     require(manifest["upstream"]["host"] == "127.0.0.1" and manifest["upstream"]["path"] == "/mcp",
             "unsupported upstream endpoint")
+    require(manifest["upstream"]["port"] == TARGET_READY_PORT,
+            "unsupported ChronosGraph readiness port")
     require(manifest["upstream"]["hostHeader"] == f"127.0.0.1:{manifest['upstream']['port']}",
             "unexpected upstream Host header")
     require(manifest["forwarding"]["user"] not in {t["operator"], g["operator"], "root"}, "forward user collision")
@@ -509,7 +512,7 @@ def target_admission(manifest: dict[str, Any], host: dict[str, Any], runner: Run
     require(isinstance(bindings, list) and len(bindings) == 1
             and bindings[0] == {"HostIp": "127.0.0.1", "HostPort": str(manifest["upstream"]["port"])},
             "target listener is not bound exclusively to the approved loopback endpoint")
-    connection = http.client.HTTPConnection("127.0.0.1", manifest["upstream"]["port"], timeout=5)
+    connection = http.client.HTTPConnection("127.0.0.1", TARGET_READY_PORT, timeout=5)
     try:
         connection.request("GET", "/readyz", headers={"Host": manifest["upstream"]["hostHeader"]})
         response = connection.getresponse()
@@ -1154,64 +1157,95 @@ def execute(args: argparse.Namespace) -> int:
         raise EternalError("invalid Host configuration JSON") from None
     validate(config, manifest)
     runner = Runner()
+    handlers = {
+        "apply": _execute_apply,
+        "challenge": _execute_challenge,
+        "evidence": _execute_evidence,
+        "binding-plan": _execute_binding_plan,
+        "plan": _execute_plan,
+        "status": _execute_plan,
+    }
     try:
-        if args.host_operation == "apply":
-            require(isinstance(args.approved_plan, str) and bool(SHA.fullmatch(args.approved_plan)),
-                    "explicit approved Host plan digest required")
-            print(apply(config, manifest, args.role, args.approved_plan, runner))
-        elif args.host_operation == "challenge":
-            require(args.role == "gateway", "binding challenges are generated against the Gateway Host plan")
-            nonce = args.challenge
-            require(isinstance(nonce, str) and bool(CHALLENGE.fullmatch(nonce)),
-                    "a 256-bit operation challenge nonce is required")
-            gateway_plan = make_plan(config, manifest, "gateway", runner)
-            require(gateway_plan["change"] == "NOOP",
-                    "Gateway must be prepared before generating a binding challenge")
-            print(json.dumps({
-                "gatewayHostPlanId": gateway_plan["planId"],
-                "challenge": derive_operation_challenge(gateway_plan["planId"], nonce),
-            }, sort_keys=True))
-        elif args.host_operation == "evidence":
-            require(args.role == "target", "Target Evidence can only be generated on the Target Host")
-            challenge = args.challenge
-            require(isinstance(challenge, str) and bool(CHALLENGE.fullmatch(challenge)),
-                    "a 256-bit operation challenge is required")
-            target_plan = make_plan(config, manifest, "target", runner)
-            evidence = build_target_evidence(config, manifest, target_plan, challenge)
-            path = BASE / config["service"] / f"target-evidence-{challenge}.json"
-            write_new(path, json.dumps(evidence, sort_keys=True, separators=(",", ":")), 0o600)
-            print(json.dumps({
-                "evidencePath": str(path),
-                "evidenceDigest": canonical_digest(evidence),
-                "expiresAt": evidence["observation"]["expiresAt"],
-            }, sort_keys=True))
-        elif args.host_operation == "binding-plan":
-            require(args.role == "gateway", "Gateway binding plans can only be made on the Gateway Host")
-            challenge_nonce = args.challenge
-            evidence_digest = args.owner_confirmed_evidence_digest
-            require(isinstance(challenge_nonce, str) and bool(CHALLENGE.fullmatch(challenge_nonce)),
-                    "256-bit operation challenge nonce is required")
-            require(isinstance(evidence_digest, str) and bool(SHA.fullmatch(evidence_digest)),
-                    "Owner-confirmed Evidence digest is required")
-            gateway_plan = make_plan(config, manifest, "gateway", runner)
-            challenge = derive_operation_challenge(gateway_plan["planId"], challenge_nonce)
-            path = BASE / config["service"] / f"target-evidence-{challenge}.json"
-            raw_evidence = read_system(path, private=True)
-            require(raw_evidence is not None and len(raw_evidence) <= 64 * 1024,
-                    "protected Target Evidence file is unavailable or oversized")
-            evidence = load_target_evidence(raw_evidence)
-            if args.approved_binding_plan is not None:
-                plan = verify_gateway_binding_plan(
-                    config, manifest, gateway_plan, evidence, evidence_digest, challenge_nonce,
-                    args.approved_binding_plan,
-                )
-            else:
-                plan = make_gateway_binding_plan(
-                    config, manifest, gateway_plan, evidence, evidence_digest, challenge_nonce,
-                )
-            print(json.dumps(plan, indent=2, sort_keys=True))
-        else:
-            print(json.dumps(make_plan(config, manifest, args.role, runner), indent=2, sort_keys=True))
+        handler = handlers.get(args.host_operation)
+        require(handler is not None, "unsupported Host operation")
+        handler(args, config, manifest, runner)
     except (OSError, ValueError, KeyError):
         raise EternalError("Host preparation could not establish required resource identity or state") from None
     return 0
+
+
+def _execute_apply(
+    args: argparse.Namespace, config: dict[str, Any], manifest: dict[str, Any], runner: Runner,
+) -> None:
+    require(isinstance(args.approved_plan, str) and bool(SHA.fullmatch(args.approved_plan)),
+            "explicit approved Host plan digest required")
+    print(apply(config, manifest, args.role, args.approved_plan, runner))
+
+
+def _execute_challenge(
+    args: argparse.Namespace, config: dict[str, Any], manifest: dict[str, Any], runner: Runner,
+) -> None:
+    require(args.role == "gateway", "binding challenges are generated against the Gateway Host plan")
+    nonce = args.challenge
+    require(isinstance(nonce, str) and bool(CHALLENGE.fullmatch(nonce)),
+            "a 256-bit operation challenge nonce is required")
+    gateway_plan = make_plan(config, manifest, "gateway", runner)
+    require(gateway_plan["change"] == "NOOP",
+            "Gateway must be prepared before generating a binding challenge")
+    print(json.dumps({
+        "gatewayHostPlanId": gateway_plan["planId"],
+        "challenge": derive_operation_challenge(gateway_plan["planId"], nonce),
+    }, sort_keys=True))
+
+
+def _execute_evidence(
+    args: argparse.Namespace, config: dict[str, Any], manifest: dict[str, Any], runner: Runner,
+) -> None:
+    require(args.role == "target", "Target Evidence can only be generated on the Target Host")
+    challenge = args.challenge
+    require(isinstance(challenge, str) and bool(CHALLENGE.fullmatch(challenge)),
+            "a 256-bit operation challenge is required")
+    target_plan = make_plan(config, manifest, "target", runner)
+    evidence = build_target_evidence(config, manifest, target_plan, challenge)
+    path = BASE / config["service"] / f"target-evidence-{challenge}.json"
+    write_new(path, json.dumps(evidence, sort_keys=True, separators=(",", ":")), 0o600)
+    print(json.dumps({
+        "evidencePath": str(path),
+        "evidenceDigest": canonical_digest(evidence),
+        "expiresAt": evidence["observation"]["expiresAt"],
+    }, sort_keys=True))
+
+
+def _execute_binding_plan(
+    args: argparse.Namespace, config: dict[str, Any], manifest: dict[str, Any], runner: Runner,
+) -> None:
+    require(args.role == "gateway", "Gateway binding plans can only be made on the Gateway Host")
+    challenge_nonce = args.challenge
+    evidence_digest = args.owner_confirmed_evidence_digest
+    require(isinstance(challenge_nonce, str) and bool(CHALLENGE.fullmatch(challenge_nonce)),
+            "256-bit operation challenge nonce is required")
+    require(isinstance(evidence_digest, str) and bool(SHA.fullmatch(evidence_digest)),
+            "Owner-confirmed Evidence digest is required")
+    gateway_plan = make_plan(config, manifest, "gateway", runner)
+    challenge = derive_operation_challenge(gateway_plan["planId"], challenge_nonce)
+    path = BASE / config["service"] / f"target-evidence-{challenge}.json"
+    raw_evidence = read_system(path, private=True)
+    require(raw_evidence is not None and len(raw_evidence) <= 64 * 1024,
+            "protected Target Evidence file is unavailable or oversized")
+    evidence = load_target_evidence(raw_evidence)
+    if args.approved_binding_plan is not None:
+        plan = verify_gateway_binding_plan(
+            config, manifest, gateway_plan, evidence, evidence_digest, challenge_nonce,
+            args.approved_binding_plan,
+        )
+    else:
+        plan = make_gateway_binding_plan(
+            config, manifest, gateway_plan, evidence, evidence_digest, challenge_nonce,
+        )
+    print(json.dumps(plan, indent=2, sort_keys=True))
+
+
+def _execute_plan(
+    args: argparse.Namespace, config: dict[str, Any], manifest: dict[str, Any], runner: Runner,
+) -> None:
+    print(json.dumps(make_plan(config, manifest, args.role, runner), indent=2, sort_keys=True))

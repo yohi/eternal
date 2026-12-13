@@ -449,15 +449,16 @@ class HostPreparationTests(unittest.TestCase):
             validate_target_evidence(evidence, self.config, self.manifest, "0" * 64, challenge, now=now)
         with self.assertRaisesRegex(EternalError, "challenge"):
             validate_target_evidence(evidence, self.config, self.manifest, digest, "a" * 64, now=now)
+        expired_at = now + dt.timedelta(minutes=16)
         with self.assertRaisesRegex(EternalError, "expired"):
             validate_target_evidence(
                 evidence, self.config, self.manifest, digest, challenge,
-                now=now + dt.timedelta(minutes=16),
+                now=expired_at,
             )
+        future = copy.deepcopy(evidence)
+        future["observation"]["observedAt"] = "2026-12-13T12:01:00Z"
+        future_digest = canonical_digest(future)
         with self.assertRaisesRegex(EternalError, "future"):
-            future = copy.deepcopy(evidence)
-            future["observation"]["observedAt"] = "2026-12-13T12:01:00Z"
-            future_digest = canonical_digest(future)
             validate_target_evidence(future, self.config, self.manifest, future_digest, challenge, now=now)
         altered = copy.deepcopy(evidence)
         altered["deployment"]["runtimeImageIdentity"] = "sha256:" + "0" * 64
