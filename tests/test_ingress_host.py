@@ -6,14 +6,14 @@ import copy
 import json
 import unittest
 from contextlib import nullcontext
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from helpers import FakeRunner
 from eternal.common import EternalError, Result
 from eternal.ingress import load_manifest
 from eternal.ingress_host import (
     apply, key, normalize_rules, render, route_collision, safe_path, validate,
-    verify_restrictions,
+    target_admission, verify_restrictions,
 )
 
 
@@ -40,6 +40,7 @@ class HostPreparationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.manifest = load_manifest("chronos-graph")
         self.config = configuration()
+        self.manifest["service"]["host"] = self.config["target"]["machineIdSha256"]
 
     def test_target_restrictions(self) -> None:
         files = render(self.config, self.manifest, "target")
@@ -127,7 +128,7 @@ class HostPreparationTests(unittest.TestCase):
         runner.on(command, Result(0, '[{"dst":"default"},{"dst":"192.168.1.0/24"}]'))
         self.assertFalse(route_collision("10.254.253.1", runner))
 
-    def test_gateway_apply_executes_guard_before_forwarding(self) -> None:
+    def test_gateway_apply_keeps_forwarding_blocked_after_guard(self) -> None:
         runner = FakeRunner()
         plan = {"planId": "approved", "change": "CREATE", "identity": "identity"}
         with (
@@ -140,13 +141,103 @@ class HostPreparationTests(unittest.TestCase):
             patch("eternal.ingress_host.verify_guard") as guard,
             patch("eternal.ingress_host.wait_forward"),
         ):
-            self.assertEqual(apply(self.config, self.manifest, "gateway", "approved", runner), "PREPARED")
+            self.assertEqual(
+                apply(self.config, self.manifest, "gateway", "approved", runner),
+                "PREPARED_FORWARDING_BLOCKED",
+            )
         commands = [args for args, _ in runner.calls]
         start_guard = ["/usr/bin/systemctl", "start", "eternal-chronos-graph-guard.service"]
-        start_forward = ["/usr/bin/systemctl", "start", "eternal-chronos-graph-forward.service"]
-        self.assertLess(commands.index(start_guard), commands.index(start_forward))
+        self.assertIn(start_guard, commands)
         guard.assert_called_once()
+        self.assertFalse(any(cmd[:3] == ["/usr/bin/systemctl", "start", "eternal-chronos-graph-forward.service"]
+                             for cmd in commands))
         self.assertFalse(any("caddy" in cmd and "up" in cmd for cmd in commands))
+
+    def test_target_environment_and_admission_must_match_manifest(self) -> None:
+        raw_env = b"ETERNAL_ENVIRONMENT_ID=eternal-synthetic\n"
+        cfg = {
+            "ETERNAL_SERVICE_ID": "chronos-graph",
+            "ETERNAL_HOST_ID": self.config["target"]["hostname"],
+            "ETERNAL_ENVIRONMENT_ID": "different-environment",
+            "ETERNAL_ADMISSION_FILE": "/etc/eternal/admission.json",
+            "CHRONOS_BIND_PORT": str(self.manifest["upstream"]["port"]),
+        }
+        with (
+            patch("eternal.ingress_host.read_system", side_effect=[raw_env, b"{}"]),
+            patch("eternal.ingress_host.parse_env_file", return_value=cfg),
+        ):
+            with self.assertRaisesRegex(EternalError, "deployment identity mismatch"):
+                target_admission(self.manifest, self.config["target"], FakeRunner())
+
+        cfg["ETERNAL_ENVIRONMENT_ID"] = self.manifest["service"]["environment"]
+        with (
+            patch("eternal.ingress_host.read_system", side_effect=[
+                raw_env, b'{"environment":"wrong","exposure":{"mode":"cloudflare-home-gw"}}',
+            ]),
+            patch("eternal.ingress_host.parse_env_file", return_value=cfg),
+            patch("eternal.ingress_host.require_eternal_config_path", return_value="/etc/eternal/admission.json"),
+            patch("eternal.ingress_host.safe_path", return_value="/etc/eternal/admission.json"),
+            patch("eternal.ingress_host.evaluate_admission", return_value=[]),
+            patch("eternal.ingress_host.load_policy", return_value={}),
+        ):
+            with self.assertRaisesRegex(EternalError, "admission environment differs"):
+                target_admission(self.manifest, self.config["target"], FakeRunner())
+
+    def test_target_artifact_listener_mismatch_and_unobservable_identity_fail_closed(self) -> None:
+        raw_env = b"target-env"
+        admission = json.dumps({"environment": self.manifest["service"]["environment"],
+                                "exposure": {"mode": "cloudflare-home-gw"}}).encode()
+        cfg = {
+            "ETERNAL_SERVICE_ID": "chronos-graph",
+            "ETERNAL_HOST_ID": self.config["target"]["hostname"],
+            "ETERNAL_ENVIRONMENT_ID": self.manifest["service"]["environment"],
+            "ETERNAL_ADMISSION_FILE": "/etc/eternal/admission.json",
+            "CHRONOS_BIND_PORT": str(self.manifest["upstream"]["port"]),
+        }
+        deployment = MagicMock()
+        deployment.state.load.return_value = {"current": "sha256:" + "0" * 64, "artifacts": {}}
+        common = (
+            patch("eternal.ingress_host.read_system", side_effect=[raw_env, admission]),
+            patch("eternal.ingress_host.parse_env_file", return_value=cfg),
+            patch("eternal.ingress_host.require_eternal_config_path", return_value="/etc/eternal/admission.json"),
+            patch("eternal.ingress_host.safe_path", return_value="/etc/eternal/admission.json"),
+            patch("eternal.ingress_host.evaluate_admission", return_value=[]),
+            patch("eternal.ingress_host.load_policy", return_value={}),
+            patch("eternal.chronos.ChronosDeployment", return_value=deployment),
+        )
+        with common[0], common[1], common[2], common[3], common[4], common[5], common[6]:
+            with self.assertRaisesRegex(EternalError, "selected artifact differs"):
+                target_admission(self.manifest, self.config["target"], FakeRunner())
+
+        deployment.state.load.return_value = {
+            "current": self.manifest["upstream"]["artifact"].split(";image:")[-1],
+            "artifacts": {self.manifest["upstream"]["artifact"].split(";image:")[-1]: {"tag": "pinned"}},
+        }
+        deployment.running_container.return_value = "fixture-container"
+        runner = FakeRunner().on(
+            ("/usr/bin/docker", "inspect", "--format", "{{.Image}}", "fixture-container"),
+            Result(0, "sha256:" + "f" * 64),
+        )
+        with common[0], common[1], common[2], common[3], common[4], common[5], common[6]:
+            with self.assertRaisesRegex(EternalError, "running target container image"):
+                target_admission(self.manifest, self.config["target"], runner)
+
+        expected_image = self.manifest["upstream"]["artifact"].split(";image:")[-1]
+        runner = FakeRunner().on(
+            ("/usr/bin/docker", "inspect", "--format", "{{.Image}}", "fixture-container"),
+            Result(0, expected_image),
+        ).on(
+            ("/usr/bin/docker", "inspect", "--format", "{{json .NetworkSettings.Ports}}", "fixture-container"),
+            Result(0, json.dumps({
+                f"{self.manifest['upstream']['port']}/tcp": [
+                    {"HostIp": "0" + ".0.0.0", "HostPort": str(self.manifest["upstream"]["port"])}
+                ],
+            })),
+        )
+        with common[0], common[1], common[2], common[3], common[4], common[5], common[6]:
+            with patch("eternal.ingress_host.forward_ready", return_value=True):
+                with self.assertRaisesRegex(EternalError, "not bound exclusively"):
+                    target_admission(self.manifest, self.config["target"], runner)
 
     def test_gateway_guard_failure_does_not_start_forwarding(self) -> None:
         runner = FakeRunner()

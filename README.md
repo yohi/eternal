@@ -7,7 +7,7 @@ Shared infrastructure and deployment management for AI agent services.
 Eternal manages the operator-owned deployment environment independently of the product repositories. It aims to combine self-hosted compute with selectively adopted cloud services without variable billing.
 
 > [!IMPORTANT]
-> Deployment definitions for ChronosGraph v3.3.1 and Nexus v3.0.0 are implemented. Remote ingress supports strict manifests, read-only plans, sanitized read-only Cloudflare discovery and isolated fixture lifecycle checks; live Host provisioning, Cloudflare mutation and TLS operations are blocked. `make test` and `make lint` passed on the current feature branch; see the [verification record](docs/verification.md). No service is deployed, no artifact has been built, no cloud resources are managed and no CI is enabled. Every live action requires separate Owner authorization.
+> Deployment definitions for ChronosGraph v3.3.1 and Nexus v3.0.0 are implemented. Remote ingress supports strict manifests, read-only plans, sanitized read-only Cloudflare discovery and isolated fixture lifecycle checks. Create-only Host preparation and target runtime identity checks are implemented but unverified on a Host; gateway forwarding activation remains blocked because target evidence cannot yet be securely bound across the restricted SSH channel. Cloudflare mutation, Origin activation, TLS operations and live lifecycle actions remain blocked. Verification is commit-specific; see the [verification record](docs/verification.md). No service is deployed, no artifact has been built, no cloud resources are managed and no CI is enabled. Every live action requires separate Owner authorization.
 
 ## How to Use This Repository
 

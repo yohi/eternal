@@ -171,10 +171,17 @@ def _ingress_doctor() -> int:
         "manifest": "supported",
         "plan": "read-only",
         "fixtureLifecycle": ["apply", "adopt", "idempotency"],
-        "cloudflareDiscovery": "read-only",
-        "liveHost": "BLOCKED",
+        "hostPreparation": "IMPLEMENTED_UNVERIFIED",
+        "targetRuntimeIdentity": "IMPLEMENTED_UNVERIFIED",
+        "gatewayGuardAndDedicatedIp": "IMPLEMENTED_UNVERIFIED",
+        "forwardingActivation": "BLOCKED_TARGET_GATEWAY_IDENTITY_BINDING",
+        "originActivation": "BLOCKED",
+        "cloudflareDiscovery": "READ_ONLY",
         "cloudflareMutation": "BLOCKED",
-        "tlsIssueOrRenew": "BLOCKED",
+        "liveAdopt": "BLOCKED",
+        "liveDisable": "BLOCKED",
+        "liveRollback": "BLOCKED",
+        "tlsIssuance": "BLOCKED",
         "credentialRotation": "BLOCKED",
         "nexusCloudflareTunnel": "BLOCKED_BY_UPSTREAM_CONTRACT",
     }, indent=2))
@@ -250,8 +257,11 @@ def _ingress_status(args: argparse.Namespace, manifest: dict[str, Any], state: P
         raise EternalError("live or unknown state backend cannot be verified by this fixture-only implementation")
     if current.get("serviceId") != args.service:
         raise EternalError("state belongs to another service")
-    desired = remote_ingress.plan(manifest, state)["desired"]
-    matches = current.get("desired") == desired
+    current_plan = remote_ingress.plan(manifest, state)
+    matches = (
+        current.get("desired") == current_plan["desired"]
+        and current.get("manifestDigest") == remote_ingress.canonical_digest(manifest)
+    )
     print(("PASS" if matches else "DRIFT") + f" backend={current.get('backend', 'unknown')}")
     return 0 if matches else 3
 

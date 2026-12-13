@@ -375,7 +375,7 @@ def observe(config: dict[str, Any], manifest: dict[str, Any], role: str,
     if role == "target":
         pub = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()
         require(key(" ".join(pub[:2])) == key(config["ssh"]["targetHostKey"]), "target Host key mismatch")
-        observed["admissionDigest"] = target_admission(manifest, host)
+        observed["admissionDigest"] = target_admission(manifest, host, runner)
         observed["forwardUserExists"] = account(manifest["forwarding"]["user"])
         observed["forwardGroupExists"] = group_exists(manifest["forwarding"]["user"])
         run(runner, SSHD_BIN, "-t")
@@ -431,19 +431,23 @@ def gateway_admission(config: dict[str, Any], manifest: dict[str, Any]) -> None:
     require(record.get("exposure", {}).get("mode") == "cloudflare-home-gw", "Home GW exposure must be approved")
 
 
-def target_admission(manifest: dict[str, Any], host: dict[str, Any]) -> str:
-    from .chronos import CONFIG_SCHEMA
+def target_admission(manifest: dict[str, Any], host: dict[str, Any], runner: Runner) -> str:
+    from .chronos import CONFIG_SCHEMA, ChronosDeployment, Host as ChronosHost
 
     path = Path("/etc/eternal/chronos-graph.env")
     raw = read_system(path, private=True)
     require(raw is not None, "target deployment configuration required")
     cfg = parse_env_file(path, CONFIG_SCHEMA)
     require(cfg["ETERNAL_SERVICE_ID"] == "chronos-graph" and cfg["ETERNAL_HOST_ID"] == host["hostname"]
-            and int(cfg["CHRONOS_BIND_PORT"]) == manifest["upstream"]["port"], "target deployment identity mismatch")
+            and cfg["ETERNAL_ENVIRONMENT_ID"] == manifest["service"]["environment"]
+            and manifest["service"]["host"] == host["machineIdSha256"]
+            and manifest["upstream"]["host"] == "127.0.0.1"
+            and int(cfg["CHRONOS_BIND_PORT"]) == manifest["upstream"]["port"],
+            "target deployment identity mismatch")
     admission_path = require_eternal_config_path(safe_path(cfg["ETERNAL_ADMISSION_FILE"]))
     record = read_system(admission_path, private=True)
     require(record is not None, "target admission record required")
-    context = AdmissionContext(service="chronos-graph", environment=cfg["ETERNAL_ENVIRONMENT_ID"],
+    context = AdmissionContext(service="chronos-graph", environment=manifest["service"]["environment"],
                                host_id=host["hostname"], action="ingress", image_id=pinned_image(manifest))
     try:
         admission = json.loads(record)
@@ -452,7 +456,41 @@ def target_admission(manifest: dict[str, Any], host: dict[str, Any]) -> str:
     require(not evaluate_admission(admission, context, load_policy(), hostname=host["hostname"]),
             "target ingress admission denied")
     require(admission.get("exposure", {}).get("mode") == "cloudflare-home-gw", "Home GW exposure must be approved")
-    return sha(raw + b"\x00" + record)
+    require(admission.get("environment") == manifest["service"]["environment"],
+            "target admission environment differs from manifest")
+
+    deployment = ChronosDeployment(path, ChronosHost(runner=runner))
+    artifact_id = pinned_image(manifest)
+    state = deployment.state.load()
+    require(state.get("current") == artifact_id, "target selected artifact differs from ingress manifest")
+    artifact = state.get("artifacts", {}).get(artifact_id)
+    require(isinstance(artifact, dict) and isinstance(artifact.get("tag"), str),
+            "target artifact is not recorded by ChronosGraph deployment state")
+    container_id = deployment.running_container(artifact["tag"])
+    require(bool(container_id), "target ChronosGraph container is not running")
+    inspected_image = run(runner, "/usr/bin/docker", "inspect", "--format", "{{.Image}}", container_id).strip()
+    require(inspected_image == artifact_id, "running target container image differs from approved artifact")
+    port_json = run(runner, "/usr/bin/docker", "inspect", "--format",
+                    "{{json .NetworkSettings.Ports}}", container_id).strip()
+    try:
+        ports = json.loads(port_json)
+    except (TypeError, ValueError):
+        raise AdmissionError("target listener mapping is not observable") from None
+    bindings = ports.get(f"{manifest['upstream']['port']}/tcp") if isinstance(ports, dict) else None
+    require(isinstance(bindings, list) and len(bindings) == 1
+            and bindings[0] == {"HostIp": "127.0.0.1", "HostPort": str(manifest["upstream"]["port"])},
+            "target listener is not bound exclusively to the approved loopback endpoint")
+    identity = canonical_digest({
+        "service": manifest["service"]["id"],
+        "environment": manifest["service"]["environment"],
+        "host": host["hostname"],
+        "bindAddress": "127.0.0.1",
+        "bindPort": manifest["upstream"]["port"],
+        "artifactId": artifact_id,
+        "containerId": container_id,
+        "portBindings": bindings,
+    })
+    return sha(raw + b"\x00" + record + b"\x00" + identity.encode())
 
 
 def as_operator(runner: Runner, config: dict[str, Any], *args: str) -> str:
@@ -658,11 +696,11 @@ def make_plan(config: dict[str, Any], manifest: dict[str, Any], role: str, runne
             require(run(runner, SYSTEMCTL_BIN, "is-active", guard_name(config)).strip() == "active"
                     and run(runner, SYSTEMCTL_BIN, "is-enabled", guard_name(config)).strip() == "enabled",
                     "managed guard unit is not active and enabled")
-            require(observed["forwardListening"] and forward_ready(),
-                    "managed forwarding is not ready; no automatic restart")
-            require(run(runner, SYSTEMCTL_BIN, "is-active", unit_name(config)).strip() == "active"
-                    and run(runner, SYSTEMCTL_BIN, "is-enabled", unit_name(config)).strip() == "enabled",
-                    "managed forwarding unit is not active and enabled")
+            require(not observed["forwardListening"],
+                    "forwarding is active while target/gateway identity binding is blocked")
+            require(run(runner, SYSTEMCTL_BIN, "is-active", unit_name(config)).strip() != "active"
+                    and run(runner, SYSTEMCTL_BIN, "is-enabled", unit_name(config)).strip() != "enabled",
+                    "forwarding unit is active while target/gateway identity binding is blocked")
         change = "NOOP"
     else:
         require(all(value is None for value in observed["files"].values()), "existing resource: adopt not supported")
@@ -674,8 +712,12 @@ def make_plan(config: dict[str, Any], manifest: dict[str, Any], role: str, runne
         change = "CREATE"
     result = {"service": config["service"], "role": role, "identity": identity, "change": change,
               "observed": observed, "desired": desired, "originActivation": "BLOCKED",
+              "forwardingActivation": ("BLOCKED_TARGET_GATEWAY_IDENTITY_BINDING"
+                                       if role == "gateway" else "NOT_APPLICABLE"),
+              "blockers": (["target runtime identity cannot be securely attested to the gateway over the restricted SSH channel"]
+                           if role == "gateway" else []),
               "scope": ("target SSH setup" if role == "target"
-                        else "gateway guard, dedicated IP, loopback SSH forwarding and inactive proxy configuration")}
+                        else "gateway guard, dedicated IP and inactive forwarding/proxy configuration")}
     result["planId"] = canonical_digest(result)
     return result
 
@@ -718,7 +760,7 @@ def apply(config: dict[str, Any], manifest: dict[str, Any], role: str, approved:
         except BaseException:
             _recover_failed_apply(config, role, runner, created, files, progress)
             raise
-        return "PREPARED"
+        return "PREPARED_FORWARDING_BLOCKED" if role == "gateway" else "PREPARED"
 
 
 def _activate_target(
@@ -751,10 +793,8 @@ def _activate_gateway(
     run(runner, SYSTEMCTL_BIN, "start", guard_name(config))
     verify_guard(config, manifest, runner)
     run(runner, SYSTEMCTL_BIN, "enable", guard_name(config))
-    progress["forwarding"] = True
-    run(runner, SYSTEMCTL_BIN, "start", unit_name(config))
-    wait_forward()
-    run(runner, SYSTEMCTL_BIN, "enable", unit_name(config))
+    # The restricted SSH channel cannot return trusted target runtime evidence.
+    # Leave forwarding inactive until a separately approved binding exists.
 
 
 def _recover_failed_apply(

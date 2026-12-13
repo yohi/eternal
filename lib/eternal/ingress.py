@@ -7,11 +7,17 @@ idempotency without implying live admission or provisioning.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import ipaddress
 import json
+import os
 import re
+import secrets
+import stat
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -188,24 +194,201 @@ def canonical_digest(data: dict[str, Any]) -> str:
 
 
 def _require_fixture_path(path: Path) -> None:
-    if path.is_symlink():
-        raise IngressError("fixture paths must not be symlinks")
+    if not path.is_absolute():
+        raise IngressError("fixture paths must be absolute")
     try:
-        path.resolve().relative_to(Path(tempfile.gettempdir()).resolve())
+        path.relative_to(Path(tempfile.gettempdir()))
     except ValueError:
         raise IngressError("fixture state and discovery files must be under the system temporary directory") from None
 
 
+@contextmanager
+def _fixture_parent(path: Path, *, create: bool = False) -> Iterator[tuple[int, str]]:
+    """Open a fixture parent without following replaceable path components."""
+    _require_fixture_path(path)
+    root = Path(tempfile.gettempdir()).resolve()
+    normalized = Path(os.path.abspath(path))
+    try:
+        relative = normalized.relative_to(root)
+    except ValueError:
+        raise IngressError("fixture path escapes the system temporary directory") from None
+    if not relative.parts:
+        raise IngressError("fixture path must name a file")
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        parent_fd = os.open(root, flags)
+    except OSError:
+        raise IngressError("fixture root is unavailable or unsafe") from None
+    try:
+        root_stat = os.fstat(parent_fd)
+        if not stat.S_ISDIR(root_stat.st_mode) or not (
+            (root_stat.st_uid == 0 and root_stat.st_mode & stat.S_ISVTX and root_stat.st_mode & 0o002)
+            or (root_stat.st_uid == os.geteuid() and root_stat.st_mode & 0o300 == 0o300
+                and not root_stat.st_mode & 0o022)
+        ):
+            raise IngressError("fixture root ownership or permissions are unsafe")
+        for component in relative.parts[:-1]:
+            try:
+                child_fd = os.open(component, flags, dir_fd=parent_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise IngressError("fixture parent directory does not exist") from None
+                try:
+                    os.mkdir(component, 0o700, dir_fd=parent_fd)
+                    os.fsync(parent_fd)
+                    child_fd = os.open(component, flags, dir_fd=parent_fd)
+                except OSError:
+                    raise IngressError("fixture parent directory could not be created safely") from None
+            except OSError:
+                raise IngressError("fixture parent must not contain symlinks or non-directories") from None
+            info = os.fstat(child_fd)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o300 != 0o300 or info.st_mode & 0o022):
+                os.close(child_fd)
+                raise IngressError("fixture parent ownership or permissions are unsafe")
+            os.close(parent_fd)
+            parent_fd = child_fd
+        yield parent_fd, relative.parts[-1]
+    finally:
+        os.close(parent_fd)
+
+
+def _read_fixture_file(path: Path, *, required: bool = False) -> bytes | None:
+    with _fixture_parent(path) as (parent_fd, name):
+        flags = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(name, flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            if required:
+                raise IngressError("fixture file is unavailable") from None
+            return None
+        except OSError:
+            raise IngressError("fixture file cannot be opened safely") from None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                raise IngressError("fixture file must be an owned regular file")
+            if info.st_mode & 0o077:
+                raise IngressError("fixture file permissions must be 0600 or stricter")
+            chunks = []
+            while chunk := os.read(fd, 65536):
+                chunks.append(chunk)
+            return b"".join(chunks)
+        except OSError:
+            raise IngressError("fixture file is unreadable") from None
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def _fixture_lock(parent_fd: int, name: str) -> Iterator[None]:
+    lock_name = name + ".lock"
+    flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_name, flags, 0o600, dir_fd=parent_fd)
+    except OSError:
+        raise IngressError("fixture state lock cannot be opened safely") from None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077):
+            raise IngressError("fixture lock ownership or permissions are unsafe")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _write_fixture_state(parent_fd: int, name: str, value: dict[str, Any]) -> tuple[int, int]:
+    data = (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    temp_name = f".{name}.{secrets.token_hex(12)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    published: tuple[int, int] | None = None
+    try:
+        fd = os.open(temp_name, flags, 0o600, dir_fd=parent_fd)
+    except OSError:
+        raise IngressError("fixture state could not be staged safely") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise IngressError("new fixture state has unsafe ownership or permissions")
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short fixture state write")
+            view = view[written:]
+        os.fsync(fd)
+        try:
+            os.link(temp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+        except FileExistsError:
+            raise IngressError("fixture state already exists; refusing to overwrite") from None
+        except OSError:
+            raise IngressError("fixture state could not be published safely") from None
+        final_info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        published = (final_info.st_dev, final_info.st_ino)
+        os.unlink(temp_name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    except OSError:
+        try:
+            os.unlink(temp_name, dir_fd=parent_fd)
+        except OSError:
+            pass
+        if published is not None:
+            _unlink_fixture_state(parent_fd, name, published)
+        raise IngressError("fixture state write failed; incomplete state was removed") from None
+    except IngressError:
+        try:
+            os.unlink(temp_name, dir_fd=parent_fd)
+        except OSError:
+            pass
+        if published is not None:
+            _unlink_fixture_state(parent_fd, name, published)
+        raise
+    finally:
+        os.close(fd)
+    assert published is not None
+    return published
+
+
+def _unlink_fixture_state(parent_fd: int, name: str, identity: tuple[int, int]) -> None:
+    try:
+        info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if (info.st_dev, info.st_ino) == identity:
+            os.unlink(name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+    except OSError:
+        pass
+
+
+def _verify_fixture_parent(path: Path, parent_fd: int, name: str, state_identity: tuple[int, int]) -> None:
+    pinned = os.fstat(parent_fd)
+    try:
+        with _fixture_parent(path) as (current_fd, current_name):
+            current = os.fstat(current_fd)
+            matches = (current.st_dev == pinned.st_dev and current.st_ino == pinned.st_ino
+                       and current_name == name)
+    except IngressError:
+        _unlink_fixture_state(parent_fd, name, state_identity)
+        raise IngressError("fixture parent changed during state update") from None
+    if not matches:
+        _unlink_fixture_state(parent_fd, name, state_identity)
+        raise IngressError("fixture parent changed during state update")
+    try:
+        info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError:
+        raise IngressError("fixture state changed during state update") from None
+    if (info.st_dev, info.st_ino) != state_identity:
+        raise IngressError("fixture state changed during state update")
+
+
 def plan(doc: dict[str, Any], state_path: Path | None = None) -> dict[str, Any]:
-    desired = {
-        "service": doc["service"],
-        "upstream": doc["upstream"],
-        "origin": doc["origin"],
-        "forwarding": doc["forwarding"],
-        "cloudflare": doc["cloudflare"],
-    }
+    manifest_digest = canonical_digest(doc)
+    desired = doc
     state = _read_state(state_path) if state_path else None
-    same = state is not None and state.get("desired") == desired
+    same = (state is not None and state.get("manifestDigest") == manifest_digest
+            and state.get("desired") == desired)
     conflict = state is not None and state.get("serviceId") != doc["service"]["id"]
     blockers = _plan_blockers(doc, state, conflict)
     if same:
@@ -217,6 +400,7 @@ def plan(doc: dict[str, Any], state_path: Path | None = None) -> dict[str, Any]:
     body = {
         "schemaVersion": 1,
         "serviceId": doc["service"]["id"],
+        "manifestDigest": manifest_digest,
         "desired": desired,
         "current": state.get("desired") if state else None,
         "change": change,
@@ -268,75 +452,80 @@ def _state_blockers(state: dict[str, Any] | None, conflict: bool) -> list[str]:
 
 
 def _read_state(path: Path) -> dict[str, Any] | None:
-    if path.is_symlink():
-        raise IngressError("state file must not be a symlink")
     try:
-        if path.exists() and not path.is_file():
-            raise IngressError("state path must be a regular file")
-        if path.exists() and path.stat().st_mode & 0o077:
-            raise IngressError("state file permissions must be 0600 or stricter")
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
+        raw = _read_fixture_file(path)
+        if raw is None:
+            return None
+        value = json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        raise IngressError("state file is unreadable or invalid JSON") from None
+    except IngressError:
+        raise
     except (OSError, json.JSONDecodeError):
         raise IngressError("state file is unreadable or invalid JSON") from None
     if not isinstance(value, dict) or value.get("schemaVersion") != 1:
         raise IngressError("state file schema is invalid")
+    if value.get("backend") == "fixture-only" and not isinstance(value.get("manifestDigest"), str):
+        raise IngressError("legacy fixture state has no manifest identity; recreate it explicitly")
     return value
 
 
 def apply_fixture(doc: dict[str, Any], state_path: Path, approved_plan_id: str) -> bool:
-    _require_fixture_path(state_path)
-    current_plan = plan(doc, state_path)
-    if current_plan["planId"] != approved_plan_id:
-        raise AdmissionError("approved plan identity does not match current desired state")
-    state = _read_state(state_path)
-    if state and state.get("backend") != "fixture-only":
-        raise IngressError("live or unknown state backend cannot be modified by fixture apply")
-    if state and state.get("serviceId") != doc["service"]["id"]:
-        raise IngressError("state is owned by a different service")
-    desired = current_plan["desired"]
-    if state and state.get("desired") == desired:
-        return False
-    if state and state.get("desired") != desired:
-        raise IngressError("state drift requires explicit review; automatic apply refused")
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps({
-        "schemaVersion": 1,
-        "backend": "fixture-only",
-        "serviceId": doc["service"]["id"],
-        "desired": desired,
-        "managedResourceIds": doc["cloudflare"],
-    }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    state_path.chmod(0o600)
-    return True
+    with _fixture_parent(state_path, create=True) as (parent_fd, name), _fixture_lock(parent_fd, name):
+        current_plan = plan(doc, state_path)
+        if current_plan["planId"] != approved_plan_id:
+            raise AdmissionError("approved plan identity does not match current desired state")
+        state = _read_state(state_path)
+        if state and state.get("backend") != "fixture-only":
+            raise IngressError("live or unknown state backend cannot be modified by fixture apply")
+        if state and state.get("serviceId") != doc["service"]["id"]:
+            raise IngressError("state is owned by a different service")
+        desired = current_plan["desired"]
+        if state and state.get("desired") == desired and state.get("manifestDigest") == current_plan["manifestDigest"]:
+            return False
+        if state:
+            raise IngressError("state drift requires explicit review; automatic apply refused")
+        state_identity = _write_fixture_state(parent_fd, name, {
+            "schemaVersion": 1,
+            "backend": "fixture-only",
+            "serviceId": doc["service"]["id"],
+            "manifestDigest": current_plan["manifestDigest"],
+            "desired": desired,
+            "managedResourceIds": doc["cloudflare"],
+        })
+        _verify_fixture_parent(state_path, parent_fd, name, state_identity)
+        return True
 
 
 def adopt_fixture(doc: dict[str, Any], discovery_path: Path, state_path: Path, approval: str) -> bool:
-    _require_fixture_path(discovery_path)
-    _require_fixture_path(state_path)
-    if not approval or approval != canonical_digest(doc["cloudflare"]):
-        raise AdmissionError("adopt approval does not match discovered resource identities")
-    if state_path.exists():
-        raise IngressError("state already exists; adopt never overwrites managed state")
+    discovery_raw = _read_fixture_file(discovery_path, required=True)
     try:
-        discovery = json.loads(discovery_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        discovery = json.loads(discovery_raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
         raise IngressError("discovery fixture is unavailable or invalid") from None
-    if discovery != doc["cloudflare"]:
-        raise IngressError("discovered resource identity differs from manifest")
-    desired = plan(doc)["desired"]
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps({
-        "schemaVersion": 1,
-        "backend": "fixture-only",
-        "serviceId": doc["service"]["id"],
-        "desired": desired,
-        "managedResourceIds": discovery,
-        "adopted": True,
-    }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    state_path.chmod(0o600)
-    return True
+    approval_identity = canonical_digest({
+        "manifestDigest": canonical_digest(doc),
+        "discoveryDigest": canonical_digest(discovery) if isinstance(discovery, dict) else None,
+    })
+    if not approval or approval != approval_identity:
+        raise AdmissionError("adopt approval does not match manifest and discovered identities")
+    with _fixture_parent(state_path, create=True) as (parent_fd, name), _fixture_lock(parent_fd, name):
+        if _read_state(state_path) is not None:
+            raise IngressError("state already exists; adopt never overwrites managed state")
+        if discovery != doc["cloudflare"]:
+            raise IngressError("discovered resource identity differs from manifest")
+        manifest_digest = canonical_digest(doc)
+        state_identity = _write_fixture_state(parent_fd, name, {
+            "schemaVersion": 1,
+            "backend": "fixture-only",
+            "serviceId": doc["service"]["id"],
+            "manifestDigest": manifest_digest,
+            "desired": doc,
+            "managedResourceIds": discovery,
+            "adopted": True,
+        })
+        _verify_fixture_parent(state_path, parent_fd, name, state_identity)
+        return True
 
 
 def credential_hash(output: str, product: str) -> str:

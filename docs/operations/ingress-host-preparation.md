@@ -1,8 +1,9 @@
 # Host preparation (limited, create-only)
 
-This is an executable first increment of #13, not full ingress provisioning.
-It is intentionally **not** suitable for adopting the already-running #12
-configuration. The Nexus Cloudflare contract gate stays closed.
+This is an implemented but Host-unverified first increment of #13, not full
+ingress provisioning. It is intentionally **not** suitable for adopting the
+already-running #12 configuration. The Nexus Cloudflare contract gate stays
+closed.
 
 On each Host install the same trusted Eternal revision in a root-owned
 non-user-writable installation. Copy the host-preparation example to a
@@ -35,18 +36,25 @@ It validates the existing certificate and pinned Rootless Docker image,
 including a temporary networkless Caddy validation container. It installs
 and starts a dedicated guard unit (nftables first, then lo/32), verifies
 the full dedicated table and IP, enables the guard, then starts and
-enables the restricted loopback SSH forward after an upstream readiness
-probe. The guard is configured to start on boot, but boot recovery is
-not yet verified. It deliberately does **not** modify the real hosts
+enables the guard, but leaves the restricted SSH forward inactive. Target
+admission requires a matching manifest/deployment/approval environment and
+checks the selected artifact, running container image and exact loopback port
+mapping; those results are bound into the target Host plan identity. The
+restricted SSH channel cannot securely convey that evidence to the gateway,
+so forwarding activation remains blocked. A readiness response cannot replace
+the identity check. The guard is configured to start on boot, but boot recovery
+is not yet verified. It deliberately does **not** modify the real hosts
 file or start the Caddy Origin. It never issues certificates, contacts
 Cloudflare or pulls images.
 Target apply also requires the existing root-only ChronosGraph ingress
-admission (synthetic scope, approved image and cloudflare-home-gw exposure).
+admission (matching environment, synthetic scope, approved image and
+cloudflare-home-gw exposure).
 
 Only fresh resources are supported; a conflict is an error, not an
 implicit adoption. A successful receipt binds both Host definitions,
 manifest and generated file digests. Reapply requires a fresh plan and
-reports no-op for matching managed files and ready forwarding. A receipt
+reports no-op for matching managed files and the guard; forwarding remains
+blocked. A receipt
 is not proof of full ingress readiness or Gateway policy effectiveness. On partial failure
 do not blindly retry; inspect the account, files and SSH service with
 the Owner. The stop path removes the newly managed IP but intentionally
@@ -54,7 +62,8 @@ retains the protective nftables table if the operation is uncertain. Do not remo
 that table while an Origin could be listening. No automatic account
 deletion or full rollback is provided.
 
-Remaining work: persistent hosts handling, Caddy start with continuous
+Remaining work: secure target-to-gateway identity binding before forwarding
+activation, persistent hosts handling, Caddy start with continuous
 guard-loss protection, stronger cross-resource collision checks,
 adopt, disable, rollback and isolated integration tests. The
 existing broad ingress apply continues to reject live mutations.

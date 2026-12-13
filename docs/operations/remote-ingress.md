@@ -15,20 +15,29 @@ Implemented:
   MCP Portals and MCP Servers, with bounded pagination and secret redaction;
 - credential generator output parsing and SHA-256 verification without
   returning the bearer token;
+- create-only Host preparation code and target-side checks for matching
+  environment/admission identity, recorded and running image identity, and the
+  exact loopback port binding. This capability is implemented but has not been
+  verified on a Host;
+- fixture state with full-manifest digest binding and exclusive, mode-0600
+  creation; legacy fixture state without that digest is rejected.
 - explicit Nexus v3.0.0 Cloudflare Tunnel contract rejection.
 
 Blocked:
 
-- live Host SSH, IP, nftables, systemd, Docker Compose and Caddy provisioning;
+- gateway SSH forwarding activation: target runtime evidence cannot be securely
+  bound to the gateway destination through the restricted SSH channel;
+- Caddy Origin activation, live Host lifecycle/adopt/disable/rollback;
 - Cloudflare API mutation, effective-policy verification and Personal Portal
   changes;
 - Certbot certificate issue/renewal and live credential registration/rotation;
-- live adopt, rollback, disable and runtime status/verification.
+- runtime status/verification of the complete ingress lifecycle.
 
-`ingress plan` is read-only. Missing billing evidence, unverified policy
-effectiveness, placeholder Cloudflare identities and an unresolved TLS image
-digest are blockers. Passing manifest validation or a fixture test is not
-live admission.
+`ingress doctor` distinguishes implemented-but-unverified Host preparation
+from blocked forwarding and Origin activation. `ingress plan` is read-only.
+Missing billing evidence, unverified policy effectiveness, placeholder
+Cloudflare identities and an unresolved TLS image digest are blockers. Passing
+manifest validation or a fixture test is not live admission.
 
 ## Candidate manifests
 
@@ -90,9 +99,11 @@ bin/eternalctl ingress apply --service chronos-graph \
 ```
 
 Fixture state is mode `0600`. Apply validates the exact plan ID and refuses
-drift or foreign ownership. A repeat with the newly generated no-op plan is
-reported as `FIXTURE_NOOP`. This simulates lifecycle logic only; it does not
-authorize or execute live changes.
+drift or foreign ownership, writes the complete manifest digest, and uses
+exclusive creation under a per-state lock. A repeat with the newly generated
+no-op plan is reported as `FIXTURE_NOOP`. Adopt approval binds both the
+canonical manifest and discovery identities. This simulates lifecycle logic
+only; it does not authorize or execute live changes.
 
 ## Credential output validation
 
@@ -109,8 +120,8 @@ part of this implementation task.
 
 ## Live-operation decision gate
 
-Do not attempt live provisioning until a later Owner-approved implementation
-adds and verifies all of the following:
+Do not enable gateway forwarding or attempt broader live provisioning until a
+later Owner-approved implementation adds and verifies all of the following:
 
 1. scoped Host and Cloudflare adapters with read-after-write, stable resource
    ownership and safe compensation;
@@ -118,8 +129,9 @@ adds and verifies all of the following:
    exact plan identity;
 3. effective user/policy validation for Cloudflare's initial resolved IP,
    rather than destination-IP policy presence alone;
-4. dedicated forwarding, nftables guard, origin ordering and persistence
-   verification;
+4. a secure binding from verified target artifact/listener identity to the
+   gateway's restricted forwarding destination, plus nftables guard, Origin
+   ordering and persistence verification;
 5. pinned TLS renewal image, protected secret injection and safe certificate
    replacement;
 6. integration tests against isolated Host and Cloudflare fixtures.
