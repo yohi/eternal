@@ -154,6 +154,13 @@ class MockChronosHandler(BaseHTTPRequestHandler):
         request_id = request.get("id")
         method = request.get("method")
         self.server.mcp_request_methods.append(method)  # type: ignore[attr-defined]
+        if (
+            method == self.server.mcp_fail_independent_method  # type: ignore[attr-defined]
+            and self.server.mcp_request_methods.count(method)
+            == self.server.mcp_fail_independent_occurrence  # type: ignore[attr-defined]
+        ):
+            self.close_connection = True
+            return
         if method == "initialize":
             self._ok({
                 "jsonrpc": "2.0",
@@ -271,6 +278,8 @@ class MockServer:
         server.mcp_protocol = PROTOCOL
         server.mcp_tools = [{"name": "memory_save"}, {"name": "memory_search"}]
         server.mcp_request_methods = []
+        server.mcp_fail_independent_method = None
+        server.mcp_fail_independent_occurrence = 0
         server.mcp_ready_requests = 0
         server.mcp_final_ready_error = False
         server.mcp_logs_file_to_delete = None
@@ -792,6 +801,38 @@ class MCPAcceptanceTests(TempDirTestCase):
             for test_id in ("T11a", "T11b", "T11")
         }
         self.assertEqual(statuses, {"T11a": ["PASS"], "T11b": ["PASS"], "T11": ["FAIL"]})
+
+    def test_independent_handshake_exceptions_skip_unattempted_search(self) -> None:
+        cases = {
+            "initialize": {"T11a": ["FAIL"], "T11b": ["SKIPPED"], "T11": ["SKIPPED"]},
+            "notifications/initialized": {"T11a": ["PASS"], "T11b": ["FAIL"], "T11": ["SKIPPED"]},
+        }
+        marker = "eternal-synthetic marker handshake failure"
+        for method, expected in cases.items():
+            with self.subTest(method=method), MockServer() as mock_server:
+                mock_server.server.mcp_fail_independent_method = method
+                mock_server.server.mcp_fail_independent_occurrence = 3 if method == "initialize" else 2
+                evidence_dir = self.tmp / f"d4-independent-{method.replace('/', '-')}"
+                result = run_script(
+                    "--url", _url(mock_server.port),
+                    "--token-stdin",
+                    "--resume-marker", marker,
+                    "--evidence-dir", str(evidence_dir),
+                    stdin=TEST_TOKEN + "\n",
+                )
+
+            self.assertEqual(result.returncode, 1)
+            self.assertTrue((evidence_dir / "result.json").exists(), result.stdout + result.stderr)
+            payload = json.loads((evidence_dir / "result.json").read_text(encoding="utf-8"))
+            statuses = {
+                test_id: [item["status"] for item in payload["results"] if item["id"] == test_id]
+                for test_id in ("T11a", "T11b", "T11")
+            }
+            self.assertEqual(statuses, expected)
+            self.assertNotIn(
+                marker,
+                [arguments["query"] for arguments in mock_server.server.mcp_search_arguments],
+            )
 
     def test_wrong_token_ends_in_failure(self) -> None:
         with MockServer() as mock_server:

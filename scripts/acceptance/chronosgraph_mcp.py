@@ -568,6 +568,7 @@ def run(
         second = MCPClient(host, port, path, token, client.protocol, timeout)
         failed_stage = "initialize"
         t11_exception: str | None = None
+        search_attempted = False
         try:
             handshake_status, handshake_payload, _ = second.request("initialize", _init_params(second.protocol))
             negotiated_b = ""
@@ -580,6 +581,7 @@ def run(
             init_status, _, _ = second.request("notifications/initialized", None, notification=True)
             _add(checks, "T11b", "independent client initialized notification", init_status == 202, f"status={init_status}")
             failed_stage = "search"
+            search_attempted = True
             status, payload, _ = second.request(
                 "tools/call",
                 {"name": "memory_search", "arguments": {"query": marker, "project": project, "top_k": 10}},
@@ -592,30 +594,41 @@ def run(
             elif failed_stage == "initialized notification":
                 _add(checks, "T11b", "independent client initialized notification", False, f"exception: {t11_exception}")
             status, payload = 0, None
-        handshake_ok = all(item["status"] == PASS for item in checks if item["id"] in ("T11a", "T11b"))
-        matches = _exact_matches(payload, marker)
-        ids = _result_memory_ids(payload, marker)
-        id_ok = expected_memory_id is None or ids == {expected_memory_id}
-        ok = (
-            status == 200
-            and handshake_ok
-            and not _is_tool_error(payload)
-            and not _rpc_error(payload)
-            and matches == 1
-            and len(ids) == 1
-            and id_ok
-        )
-        _add(
-            checks,
-            "T11",
-            "independent client retrieved exact memory",
-            ok,
-            f"exception: {t11_exception}" if t11_exception else f"exact_matches={matches} ids={len(ids)} id_match={id_ok}",
-        )
-        if ok and matches == 1 and len(ids) == 1:
-            evidence["memory_id"] = next(iter(ids))
-        else:
+        if not search_attempted:
+            _add(
+                checks,
+                "T11",
+                "independent client retrieved exact memory",
+                True,
+                f"skipped after {failed_stage} exception: {t11_exception}",
+                status=SKIPPED,
+            )
             evidence["memory_id"] = None
+        else:
+            handshake_ok = all(item["status"] == PASS for item in checks if item["id"] in ("T11a", "T11b"))
+            matches = _exact_matches(payload, marker)
+            ids = _result_memory_ids(payload, marker)
+            id_ok = expected_memory_id is None or ids == {expected_memory_id}
+            ok = (
+                status == 200
+                and handshake_ok
+                and not _is_tool_error(payload)
+                and not _rpc_error(payload)
+                and matches == 1
+                and len(ids) == 1
+                and id_ok
+            )
+            _add(
+                checks,
+                "T11",
+                "independent client retrieved exact memory",
+                ok,
+                f"exception: {t11_exception}" if t11_exception else f"exact_matches={matches} ids={len(ids)} id_match={id_ok}",
+            )
+            if ok and matches == 1 and len(ids) == 1:
+                evidence["memory_id"] = next(iter(ids))
+            else:
+                evidence["memory_id"] = None
     else:
         _add(
             checks,
